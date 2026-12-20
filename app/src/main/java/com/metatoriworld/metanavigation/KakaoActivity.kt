@@ -26,9 +26,9 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.*
 import com.kakaomobility.knsdk.KNSDK
-import com.kakaomobility.knsdk.KNLanguageType
 import com.kakaomobility.knsdk.KNRoutePriority
 import com.kakaomobility.knsdk.common.objects.KNPOI
+import com.kakaomobility.knsdk.common.util.FloatPoint
 import com.kakaomobility.knsdk.map.knmaprenderer.objects.KNMapCameraUpdate
 import com.kakaomobility.knsdk.map.knmapview.KNMapView
 import com.kakaomobility.knsdk.map.uicustomsupport.renewal.theme.base.KNMapTheme
@@ -156,7 +156,7 @@ class KakaoActivity : Activity(), LocationListener {
             val userId=prefs.getString("installation_id",null) ?: UUID.randomUUID().toString().also{
                 prefs.edit().putString("installation_id",it).apply()
             }
-            KNSDK.initializeWithAppKey(value,"0.2.0",userId,KNLanguageType.KNLanguageType_KOREAN){error->
+            KNSDK.initializeWithAppKey(value,"0.2.0",userId){error->
                 runOnUiThread{
                     busy=false
                     if(isFinishing||isDestroyed)return@runOnUiThread
@@ -220,7 +220,7 @@ class KakaoActivity : Activity(), LocationListener {
     private fun centerOnFix(){
         val f=usableFix()?:return
         val p=KNSDK.convertWGS84ToKATEC(f.longitude,f.latitude)
-        map?.moveCamera(KNMapCameraUpdate.targetTo(p),true)
+        map?.moveCamera(KNMapCameraUpdate.targetTo(FloatPoint(p.x.toFloat(),p.y.toFloat())),true)
         initialCenter=true
     }
     override fun onLocationChanged(location:Location){
