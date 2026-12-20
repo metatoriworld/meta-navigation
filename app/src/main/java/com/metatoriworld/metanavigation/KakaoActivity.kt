@@ -229,7 +229,6 @@ class KakaoActivity : Activity(), LocationListener {
                     if(isFinishing||isDestroyed||map!==view)return@runOnUiThread
                     if(error==null){
                         try{
-                            view.setZOderMediaOverlay(true)
                             view.useTiltGesture=true
                             view.useZoomGesture=true
                             view.useBearingGesture=true
