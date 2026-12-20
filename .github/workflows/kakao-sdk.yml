@@ -1,0 +1,38 @@
+name: Inspect Kakao SDK
+on:
+  push:
+    paths:
+      - '.github/workflows/kakao-sdk.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  sdk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Android SDK
+        shell: bash
+        run: |
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "sdk.dir=$SDK" > local.properties
+      - name: Resolve official SDK dependency
+        run: gradle --no-daemon :app:verifyKakaoSdk
+      - name: Inspect public SDK symbols
+        shell: bash
+        run: |
+          find ~/.gradle/caches/modules-2/files-2.1/com.kakaomobility.knsdk -name '*.aar' -print0 | while IFS= read -r -d '' AAR; do
+            echo "$AAR"
+            JAR=$(mktemp --suffix=.jar)
+            unzip -p "$AAR" classes.jar > "$JAR"
+            jar tf "$JAR" | grep -E '(KNSDK|KNLanguageType|KNPOI|KNTrip|KNMapView|KNMapTheme|KNMapCameraUpdate|KNGuidance|KNRoutePriority|KNGuide_Location|KNGuide_Route|FloatPoint|GeoUtil|Coordinate|WGS84)\.class$' | head -100 || true
+            rm "$JAR"
+          done
