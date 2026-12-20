@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.*
@@ -173,6 +174,10 @@ class MainActivity : Activity(), LocationListener {
         space(bottom,8)
         bottom.addView(button(if(gpsMode)"● 실제 GPS" else "실제 GPS",gpsMode) { switchMode(true) },LinearLayout.LayoutParams(0,d(48),1f))
         root.addView(bottom)
+        space(root,8)
+        root.addView(button("카카오 실제 지도 연결") {
+            startActivity(Intent(this,KakaoActivity::class.java))
+        },LinearLayout.LayoutParams(-1,d(48)))
         update()
     }
     private fun setDestination() {

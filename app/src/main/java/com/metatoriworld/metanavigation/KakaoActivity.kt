@@ -1,0 +1,308 @@
+package com.metatoriworld.metanavigation
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.location.Address
+import android.location.Geocoder
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
+import android.os.Build
+import android.os.Bundle
+import android.os.Looper
+import android.os.SystemClock
+import android.text.InputType
+import android.util.Base64
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
+import android.widget.*
+import com.kakaomobility.knsdk.KNSDK
+import com.kakaomobility.knsdk.KNLanguageType
+import com.kakaomobility.knsdk.KNRoutePriority
+import com.kakaomobility.knsdk.common.objects.KNPOI
+import com.kakaomobility.knsdk.map.knmaprenderer.objects.KNMapCameraUpdate
+import com.kakaomobility.knsdk.map.knmapview.KNMapView
+import com.kakaomobility.knsdk.map.uicustomsupport.renewal.theme.base.KNMapTheme
+import java.security.MessageDigest
+import java.util.Locale
+import java.util.UUID
+import kotlin.math.roundToInt
+
+/** Credential is entered on the device. This screen only plans routes; it does not provide driving guidance. */
+class KakaoActivity : Activity(), LocationListener {
+    companion object {
+        private var installed = false
+        private var authenticated = false
+    }
+    private val bg=Color.rgb(16,23,32)
+    private val fg=Color.rgb(240,245,248)
+    private val muted=Color.rgb(160,173,185)
+    private val panel=Color.rgb(28,40,52)
+    private val mint=Color.rgb(65,226,188)
+    private lateinit var root: LinearLayout
+    private lateinit var status: TextView
+    private lateinit var key: EditText
+    private lateinit var authButton: Button
+    private lateinit var manager: LocationManager
+    private var map: KNMapView? = null
+    private var fix: Location? = null
+    private var ready = false
+    private var busy = false
+    private var initialCenter = false
+    private var pendingKey: String? = null
+    private var foreground = false
+    private fun dp(x:Int)=(x*resources.displayMetrics.density).roundToInt()
+    private fun background(c:Int)=GradientDrawable().apply{setColor(c);cornerRadius=dp(14).toFloat()}
+    private fun txt(s:String,size:Float,color:Int=fg,bold:Boolean=false)=TextView(this).apply{
+        text=s;textSize=size;setTextColor(color);setPadding(dp(8),dp(5),dp(8),dp(5))
+        if(bold) typeface=Typeface.DEFAULT_BOLD
+    }
+    private fun btn(s:String,accent:Boolean=false,action:()->Unit)=Button(this).apply{
+        text=s;textSize=14f;isAllCaps=false;setTextColor(if(accent) bg else fg)
+        background=background(if(accent)mint else panel);minimumHeight=dp(48)
+        setOnClickListener{action()}
+    }
+    private fun add(v:View){root.addView(v,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(8)})}
+    private fun layout() {
+        root=LinearLayout(this).apply{
+            orientation=LinearLayout.VERTICAL;setBackgroundColor(bg)
+            setPadding(dp(12),dp(8),dp(12),dp(10))
+        }
+        setContentView(root)
+        window.statusBarColor=bg;window.navigationBarColor=bg
+        val h=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL }
+        h.addView(btn("‹ 뒤로"){finish()},LinearLayout.LayoutParams(dp(86),dp(48)))
+        h.addView(txt("META NAV · 실제 지도",20f,fg,true),LinearLayout.LayoutParams(0,-2,1f))
+        add(h)
+        status=txt("",14f,mint,true).apply{background=background(panel)}
+        add(status)
+    }
+    override fun onCreate(savedInstanceState:Bundle?){
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        manager=getSystemService(LOCATION_SERVICE) as LocationManager
+        if(authenticated && hasPermission()) showMap() else showConnect()
+    }
+    private fun showConnect(){
+        layout()
+        status.text="카카오 SDK 인증 · 정차 상태에서 설정"
+        add(txt("앱 키는 GitHub로 보내지 않습니다. 지금 입력한 키는 카카오 SDK 인증에 사용됩니다.",14f,muted))
+        key=EditText(this).apply{
+            hint="네이티브 앱 키";setHintTextColor(muted);setTextColor(fg)
+            inputType=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setSingleLine(true)
+        }
+        add(key)
+        val hash=signingHash()
+        add(txt("Android 패키지명\n$packageName",14f,fg,true))
+        add(btn("패키지명 복사"){copy(packageName)})
+        add(txt("현재 설치 APK 키 해시\n$hash",14f,fg,true))
+        add(btn("키 해시 복사"){copy(hash)})
+        add(txt("카카오 개발자센터의 해당 네이티브 앱 키에서 위 패키지명과 키 해시를 등록해야 합니다. 새 APK 서명에 따라 해시가 다를 수 있습니다.",13f,muted))
+        authButton=btn("카카오 SDK 인증 및 지도 열기",true) {
+            val value=key.text.toString().trim()
+            if(!authenticated && value.isBlank()){
+                status.text="네이티브 앱 키를 입력하세요";return@btn
+            }
+            if(!hasPermission()){
+                pendingKey=value
+                requestPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION,Manifest.permission.ACCESS_COARSE_LOCATION),201)
+            }else if(authenticated){key.text.clear();showMap()}else connect(value)
+        }
+        add(authButton)
+        add(txt("인증 및 지도 사용 시 카카오모빌리티에 지도 요청과 위치 정보가 전달될 수 있습니다. 실제 운전 안내는 이 테스트 버전에서 제공하지 않습니다.",12f,muted))
+    }
+    private fun copy(s:String){
+        (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("META NAV",s))
+        Toast.makeText(this,"복사되었습니다",Toast.LENGTH_SHORT).show()
+    }
+    @Suppress("DEPRECATION")
+    private fun signingHash():String=try{
+        val info=if(Build.VERSION.SDK_INT>=28)
+            packageManager.getPackageInfo(packageName,PackageManager.GET_SIGNING_CERTIFICATES)
+        else packageManager.getPackageInfo(packageName,PackageManager.GET_SIGNATURES)
+        val signature=if(Build.VERSION.SDK_INT>=28) info.signingInfo?.apkContentsSigners?.firstOrNull()
+            else info.signatures?.firstOrNull()
+        if(signature==null) "확인 실패" else Base64.encodeToString(MessageDigest.getInstance("SHA-1").digest(signature.toByteArray()),Base64.NO_WRAP)
+    }catch(e:Exception){"확인 실패"}
+    private fun hasPermission()=checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)==PackageManager.PERMISSION_GRANTED
+    override fun onRequestPermissionsResult(requestCode:Int,permissions:Array<out String>,grantResults:IntArray){
+        super.onRequestPermissionsResult(requestCode,permissions,grantResults)
+        if(requestCode==201){
+            val value=pendingKey;pendingKey=null
+            if(!hasPermission())status.text="정확한 위치 권한을 허용해야 합니다"
+            else if(authenticated)showMap()
+            else if(!value.isNullOrBlank())connect(value)
+        }
+    }
+    private fun connect(value:String){
+        if(busy)return
+        busy=true;authButton.isEnabled=false;status.text="카카오 SDK 인증 중…"
+        try{
+            if(!installed){
+                KNSDK.install(application,filesDir.absolutePath+"/kakao-navigation")
+                installed=true
+            }
+            val prefs=getSharedPreferences("kakao_settings",MODE_PRIVATE)
+            val userId=prefs.getString("installation_id",null) ?: UUID.randomUUID().toString().also{
+                prefs.edit().putString("installation_id",it).apply()
+            }
+            KNSDK.initializeWithAppKey(value,"0.2.0",userId,KNLanguageType.KNLanguageType_KOREAN){error->
+                runOnUiThread{
+                    busy=false
+                    if(isFinishing||isDestroyed)return@runOnUiThread
+                    authButton.isEnabled=true
+                    if(error!=null)status.text="인증 실패 (${error.code}) · 키 및 패키지/키 해시 확인"
+                    else{
+                        authenticated=true
+                        key.text.clear()
+                        showMap()
+                    }
+                }
+            }
+        }catch(e:Exception){
+            busy=false;authButton.isEnabled=true;status.text="SDK 초기화 실패 · 다시 시도하세요"
+        }
+    }
+    private fun showMap(){
+        layout()
+        ready=false;initialCenter=false;busy=false
+        status.text="카카오 지도 로딩 중 · 주행 안내 없음"
+        val frame=FrameLayout(this)
+        root.addView(frame,LinearLayout.LayoutParams(-1,0,1f).apply{bottomMargin=dp(8)})
+        try{
+            val view=layoutInflater.inflate(R.layout.kakao_map,frame,false) as KNMapView
+            map=view
+            frame.addView(view,FrameLayout.LayoutParams(-1,-1))
+            val center=txt("+",28f,mint,true).apply{gravity=Gravity.CENTER;setShadowLayer(3f,0f,0f,bg)}
+            frame.addView(center,FrameLayout.LayoutParams(dp(50),dp(50),Gravity.CENTER))
+            KNSDK.bindingMapView(view,KNMapTheme.driveDay()){error->
+                runOnUiThread{
+                    if(isFinishing||isDestroyed)return@runOnUiThread
+                    if(error==null){
+                        ready=true;status.text="실제 지도 · 경로 탐색 테스트 (주행 안내 없음)"
+                        startGps()
+                    }else status.text="지도 초기화 실패 (${error.code})"
+                }
+            }
+        }catch(e:Exception){status.text="지도 초기화 실패"}
+        val controls=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL}
+        fun control(label:String,action:()->Unit){
+            controls.addView(btn(label,false,action),LinearLayout.LayoutParams(0,dp(48),1f).apply{marginEnd=dp(4)})
+        }
+        control("내 위치"){if(usableFix()!=null)centerOnFix() else status.text="GPS 수신을 기다려 주세요"}
+        control("주소 검색"){searchDialog()}
+        control("중심 경로"){planCenter()}
+        add(controls)
+        add(txt("지도 중심 + 표시를 목적지에 맞추고 중심 경로를 누르거나 주소를 검색하세요. 실제 경로만 표시하며 음성·회전 안내는 아직 없습니다.",12f,muted))
+    }
+    @SuppressLint("MissingPermission")
+    private fun startGps(){
+        if(!hasPermission()||!ready)return
+        try{
+            manager.removeUpdates(this)
+            if(!manager.isProviderEnabled(LocationManager.GPS_PROVIDER)){
+                status.text="GPS가 꺼져 있습니다 · 위치 설정을 확인하세요";return
+            }
+            manager.requestLocationUpdates(LocationManager.GPS_PROVIDER,1000L,0f,this,Looper.getMainLooper())
+        }catch(e:Exception){status.text="GPS 오류"}
+    }
+    private fun usableFix():Location?=fix?.takeIf{(SystemClock.elapsedRealtimeNanos()-it.elapsedRealtimeNanos)<30_000_000_000L && it.accuracy<=100f}
+    private fun centerOnFix(){
+        val f=usableFix()?:return
+        val p=KNSDK.convertWGS84ToKATEC(f.longitude,f.latitude)
+        map?.moveCamera(KNMapCameraUpdate.targetTo(p),true)
+        initialCenter=true
+    }
+    override fun onLocationChanged(location:Location){
+        fix=location
+        if(ready&&!initialCenter && usableFix()!=null)centerOnFix()
+    }
+    override fun onProviderDisabled(provider:String){fix=null;status.text="GPS 꺼짐"}
+    override fun onProviderEnabled(provider:String){if(ready)startGps()}
+    @Deprecated("Deprecated in Android")
+    override fun onStatusChanged(provider:String?,status:Int,extras:Bundle?)=Unit
+    private fun planCenter(){
+        if(!ready){status.text="지도 준비 중입니다";return}
+        val p=map?.getMapToCenter()?:return
+        plan("지도 중심",p.x.roundToInt(),p.y.roundToInt())
+    }
+    private fun searchDialog(){
+        if(!ready||busy){status.text="지도가 준비될 때까지 기다려 주세요";return}
+        if(usableFix()==null){status.text="GPS 수신 대기 중";return}
+        val field=EditText(this).apply{hint="도로명 주소 또는 장소";setSingleLine(true)}
+        AlertDialog.Builder(this).setTitle("목적지 검색").setView(field)
+            .setNegativeButton("취소",null).setPositiveButton("검색"){_,_->
+                val query=field.text.toString().trim()
+                if(query.isBlank())return@setPositiveButton
+                busy=true;status.text="주소 검색 중…"
+                Thread {
+                    @Suppress("DEPRECATION")
+                    val results:List<Address> = try{Geocoder(this,Locale.KOREA).getFromLocationName(query,5)?:emptyList()}catch(e:Exception){emptyList()}
+                    runOnUiThread {
+                        busy=false
+                        if(isFinishing||isDestroyed)return@runOnUiThread
+                        val matches=results.filter{it.hasLatitude()&&it.hasLongitude()}
+                        if(matches.isEmpty()){
+                            status.text="검색 결과 없음 · 지도 중심 경로를 이용하세요"
+                        }else{
+                            val labels=matches.map{it.getAddressLine(0)?:it.featureName?:query}.toTypedArray()
+                            AlertDialog.Builder(this).setTitle("목적지를 선택하세요").setItems(labels){_,i->
+                                val a=matches[i]
+                                val p=KNSDK.convertWGS84ToKATEC(a.longitude,a.latitude)
+                                plan(labels[i],p.x.roundToInt(),p.y.roundToInt())
+                            }.setNegativeButton("취소",null).show()
+                        }
+                    }
+                }.start()
+            }.show()
+    }
+    private fun plan(name:String,x:Int,y:Int){
+        if(!ready||busy)return
+        val f=usableFix()
+        if(f==null){status.text="정확한 GPS 수신을 기다려 주세요";return}
+        busy=true;status.text="카카오 추천 경로 탐색 중…"
+        val pos=KNSDK.convertWGS84ToKATEC(f.longitude,f.latitude)
+        val start=KNPOI("현재 위치",pos.x.roundToInt(),pos.y.roundToInt())
+        val goal=KNPOI(name,x,y)
+        try{
+            KNSDK.makeTripWithStart(start,goal,null){error,trip->
+                if(error!=null||trip==null){
+                    runOnUiThread{busy=false;status.text="경로 요청 실패"}
+                }else{
+                    trip.routeWithPriority(KNRoutePriority.KNRoutePriority_Recommand,0){routeError,routes->
+                        runOnUiThread{
+                            busy=false
+                            if(isFinishing||isDestroyed)return@runOnUiThread
+                            val route=routes?.firstOrNull()
+                            if(routeError!=null||route==null){
+                                status.text="경로를 찾지 못했습니다"
+                            }else{
+                                map?.setRoute(route)
+                                status.text=String.format(Locale.KOREA,"%s · %.1f km · 약 %d분 · 주행 안내 없음",name,route.totalDist/1000f,(route.totalTime+59)/60)
+                            }
+                        }
+                    }
+                }
+            }
+        }catch(e:Exception){busy=false;status.text="경로 요청 실패"}
+    }
+    override fun onStart(){super.onStart();foreground=true;if(authenticated){KNSDK.handleWillEnterForeground();if(ready)startGps()}}
+    override fun onResume(){super.onResume();if(authenticated)KNSDK.handleDidBecomeActive()}
+    override fun onPause(){if(authenticated)KNSDK.handleWillResignActive();super.onPause()}
+    override fun onStop(){
+        foreground=false
+        manager.removeUpdates(this);fix=null
+        if(authenticated)KNSDK.handleDidEnterBackground()
+        super.onStop()
+    }
+}
