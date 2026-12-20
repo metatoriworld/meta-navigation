@@ -62,7 +62,19 @@ class MainActivity : Activity(), LocationListener {
         val prefs = getSharedPreferences("settings", MODE_PRIVATE)
         dark = prefs.getBoolean("dark",true)
         car = prefs.getBoolean("car",false)
+        KakaoDiagnostics.installHandler(this)
         build()
+    }
+    override fun onResume(){
+        super.onResume()
+        val interrupted=KakaoDiagnostics.last(this)
+        if(interrupted!=null){
+            KakaoDiagnostics.clear(this)
+            AlertDialog.Builder(this)
+                .setTitle("이전 지도 연결이 중단됨")
+                .setMessage("마지막 단계: $interrupted\n앱 키나 위치는 저장하지 않았습니다. 이 창을 캡처해 확인해 주세요.")
+                .setPositiveButton("확인",null).show()
+        }
     }
     override fun onStart() {
         super.onStart()
@@ -116,7 +128,7 @@ class MainActivity : Activity(), LocationListener {
         setContentView(root)
 
         val header=row()
-        header.addView(label("META NAV",22f,fg,true),LinearLayout.LayoutParams(0,d(44),1f))
+        header.addView(label("META NAV 0.2.2",22f,fg,true),LinearLayout.LayoutParams(0,d(44),1f))
         header.addView(button(if(dark) "☀ 주간" else "☾ 야간") { dark=!dark; save(); build() },LinearLayout.LayoutParams(d(90),d(42)))
         root.addView(header)
         space(root,8)
@@ -176,7 +188,15 @@ class MainActivity : Activity(), LocationListener {
         root.addView(bottom)
         space(root,8)
         root.addView(button("카카오 실제 지도 연결") {
-            startActivity(Intent(this,KakaoActivity::class.java))
+            KakaoDiagnostics.record(this,"지도 연결 화면 실행")
+            try{startActivity(Intent(this,KakaoActivity::class.java))}
+            catch(e:Exception){
+                KakaoDiagnostics.clear(this)
+                AlertDialog.Builder(this).setTitle("지도 연결 실패").setMessage(e.javaClass.simpleName).setPositiveButton("확인",null).show()
+            }catch(e:LinkageError){
+                KakaoDiagnostics.clear(this)
+                AlertDialog.Builder(this).setTitle("지도 SDK 로딩 실패").setMessage(e.javaClass.simpleName).setPositiveButton("확인",null).show()
+            }
         },LinearLayout.LayoutParams(-1,d(48)))
         update()
     }

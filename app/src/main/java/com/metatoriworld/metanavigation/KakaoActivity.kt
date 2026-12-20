@@ -59,10 +59,18 @@ class KakaoActivity : Activity(), LocationListener {
     private var busy = false
     private var pendingKey: String? = null
     private var foreground = false
-    private var active = false
     private var gpsStatus: TextView? = null
     private var followRequested = true
-    private val testPoint = FloatPoint(321408f, 532832f)
+    private fun phase(label:String){KakaoDiagnostics.record(this,label)}
+    private fun failure(label:String,e:Throwable){
+        val detail="$label · ${e.javaClass.simpleName}"
+        phase(detail)
+        if(::status.isInitialized)status.text=detail
+    }
+    private inline fun sdkAction(label:String,block:()->Unit):Boolean{
+        phase(label)
+        return try{block();true}catch(e:Exception){failure(label,e);false}catch(e:LinkageError){failure(label,e);false}
+    }
     private fun dp(x:Int)=(x*resources.displayMetrics.density).roundToInt()
     private fun background(c:Int)=GradientDrawable().apply{setColor(c);cornerRadius=dp(14).toFloat()}
     private fun txt(s:String,size:Float,color:Int=fg,bold:Boolean=false)=TextView(this).apply{
@@ -83,8 +91,8 @@ class KakaoActivity : Activity(), LocationListener {
         setContentView(root)
         window.statusBarColor=bg;window.navigationBarColor=bg
         val h=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL }
-        h.addView(btn("‹ 뒤로"){finish()},LinearLayout.LayoutParams(dp(86),dp(48)))
-        h.addView(txt("META NAV · 실제 지도",20f,fg,true),LinearLayout.LayoutParams(0,-2,1f))
+        h.addView(btn("‹ 뒤로"){closeMap()},LinearLayout.LayoutParams(dp(86),dp(48)))
+        h.addView(txt("META NAV · v0.2.2",20f,fg,true),LinearLayout.LayoutParams(0,-2,1f))
         add(h)
         status=txt("",14f,mint,true).apply{background=background(panel)}
         add(status)
@@ -93,7 +101,8 @@ class KakaoActivity : Activity(), LocationListener {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         manager=getSystemService(LOCATION_SERVICE) as LocationManager
-        if(authenticated && hasPermission()) showMap() else showConnect()
+        phase("카카오 연결 화면 열기")
+        if(authenticated && hasPermission()) showAuthenticated() else showConnect()
     }
     private fun showConnect(){
         layout()
@@ -119,7 +128,7 @@ class KakaoActivity : Activity(), LocationListener {
             if(!hasPermission()){
                 pendingKey=value
                 requestPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION,Manifest.permission.ACCESS_COARSE_LOCATION),201)
-            }else if(authenticated){key.text.clear();showMap()}else connect(value)
+            }else if(authenticated){key.text.clear();showAuthenticated()}else connect(value)
         }
         add(authButton)
         add(txt("인증 및 지도 사용 시 카카오모빌리티에 지도 요청과 위치 정보가 전달될 수 있습니다. 실제 운전 안내는 이 테스트 버전에서 제공하지 않습니다.",12f,muted))
@@ -143,7 +152,7 @@ class KakaoActivity : Activity(), LocationListener {
         if(requestCode==201){
             val value=pendingKey;pendingKey=null
             if(!hasPermission())status.text="정확한 위치 권한을 허용해야 합니다"
-            else if(authenticated)showMap()
+            else if(authenticated)showAuthenticated()
             else if(!value.isNullOrBlank())connect(value)
         }
     }
@@ -152,36 +161,61 @@ class KakaoActivity : Activity(), LocationListener {
         busy=true;authButton.isEnabled=false;status.text="카카오 SDK 인증 중…"
         try{
             if(!installed){
-                KNSDK.install(application,filesDir.absolutePath+"/kakao-navigation")
+                phase("SDK 설치")
+                val sdkDir=java.io.File(filesDir,"kakao-navigation").apply{mkdirs()}
+                KNSDK.install(application,sdkDir.absolutePath)
                 installed=true
             }
             val prefs=getSharedPreferences("kakao_settings",MODE_PRIVATE)
             val userId=prefs.getString("installation_id",null) ?: UUID.randomUUID().toString().also{
                 prefs.edit().putString("installation_id",it).apply()
             }
-            KNSDK.initializeWithAppKey(value,"0.2.1",userId){error->
+            phase("SDK 인증 요청")
+            KNSDK.initializeWithAppKey(value,"0.2.2",userId){error->
                 runOnUiThread{
                     busy=false
                     if(isFinishing||isDestroyed)return@runOnUiThread
                     authButton.isEnabled=true
-                    if(error!=null)status.text="인증 실패 (${error.code}) · 키 및 패키지/키 해시 확인"
-                    else{
+                    if(error!=null){
+                        phase("SDK 인증 실패 (${error.code})")
+                        status.text="인증 실패 (${error.code}) · 키 및 패키지/키 해시 확인"
+                    }else{
                         authenticated=true
-                        if(foreground)KNSDK.handleWillEnterForeground()
-                        if(active)KNSDK.handleDidBecomeActive()
-                        key.text.clear()
-                        showMap()
+                        phase("SDK 인증 성공")
+                        try{
+                            key.text.clear()
+                            // No synthetic foreground/resume calls during first authentication.
+                            // The actual activity lifecycle handles transitions after the map is opened.
+                            showAuthenticated()
+                        }catch(e:Exception){failure("인증 후 화면 전환",e)}
+                        catch(e:LinkageError){failure("인증 후 화면 전환",e)}
                     }
                 }
             }
         }catch(e:Exception){
-            busy=false;authButton.isEnabled=true;status.text="SDK 초기화 실패 · 다시 시도하세요"
+            busy=false;authButton.isEnabled=true;failure("SDK 초기화 실패",e)
+        }catch(e:LinkageError){
+            busy=false;authButton.isEnabled=true;failure("SDK 로딩 실패",e)
         }
     }
+    private fun showAuthenticated(){
+        layout()
+        phase("SDK 인증 완료 · 지도 열기 대기")
+        status.text="카카오 SDK 인증 성공"
+        add(txt("인증과 지도 표시를 분리했습니다. 정차한 상태에서 실제 지도를 여세요.",14f,muted))
+        add(btn("실제 지도 열기",true){sdkAction("지도 화면 전환"){showMap()}})
+        add(btn("뒤로"){closeMap()})
+    }
+    private fun closeMap(){
+        KakaoDiagnostics.clear(this)
+        finish()
+    }
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed(){closeMap()}
     private fun showMap(){
         layout()
         ready=false;busy=false;followRequested=true
-        status.text="v0.2.1 · 카카오 지도 로딩 중"
+        status.text="v0.2.2 · 카카오 지도 로딩 중"
         val frame=FrameLayout(this)
         root.addView(frame,LinearLayout.LayoutParams(-1,0,1f).apply{bottomMargin=dp(8)})
         val controls=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL}
@@ -206,43 +240,44 @@ class KakaoActivity : Activity(), LocationListener {
         })
         add(txt("기본 지도는 현재 위치와 무관한 지도 테스트 지점입니다. 실제 경로만 표시하며 음성·회전 안내는 없습니다.",12f,muted))
         try{
+            phase("지도 뷰 생성")
             val view=layoutInflater.inflate(R.layout.kakao_map,frame,false) as KNMapView
             map=view
             frame.addView(view,FrameLayout.LayoutParams(-1,-1))
             val center=txt("+",28f,mint,true).apply{gravity=Gravity.CENTER;setShadowLayer(3f,0f,0f,bg)}
             frame.addView(center,FrameLayout.LayoutParams(dp(50),dp(50),Gravity.CENTER))
-            // Bind only once the view has non-zero dimensions.
-            view.addOnLayoutChangeListener(object: View.OnLayoutChangeListener {
-                override fun onLayoutChange(v:View,l:Int,t:Int,r:Int,b:Int,ol:Int,ot:Int,or:Int,ob:Int){
-                    if(r<=l||b<=t)return
-                    view.removeOnLayoutChangeListener(this)
-                    view.post{ bindMap(view) }
-                }
-            })
-        }catch(e:Exception){status.text="지도 뷰 생성 실패: ${e.javaClass.simpleName}"}
+            // Use the immediate binding order that reached the map in v0.2.0.
+            bindMap(view)
+        }catch(e:Exception){failure("지도 뷰 생성 실패",e)}
+        catch(e:LinkageError){failure("지도 뷰 로딩 실패",e)}
     }
     private fun bindMap(view:KNMapView){
         if(isFinishing||isDestroyed||map!==view)return
         try{
+            phase("지도 엔진 연결 요청")
             KNSDK.bindingMapView(view,KNMapTheme.driveDay()){error->
                 runOnUiThread{
                     if(isFinishing||isDestroyed||map!==view)return@runOnUiThread
                     if(error==null){
-                        try{
-                            view.useTiltGesture=true
-                            view.useZoomGesture=true
-                            view.useBearingGesture=true
-                            view.usePanningGesture=true
-                            ready=true
+                        ready=true
+                        phase("지도 엔진 연결 성공")
+                        status.text="지도 엔진 연결 완료 · 기본 지도 확인"
+                        // Let the renderer settle before sending any camera/GPS commands.
+                        view.postDelayed({
+                            if(isFinishing||isDestroyed||map!==view||!ready)return@postDelayed
                             showTestPoint()
                             if(foreground)startGps()
-                        }catch(e:Exception){status.text="지도 표시 준비 실패: ${e.javaClass.simpleName}"}
-                    }else status.text="지도 초기화 실패 (${error.code})"
+                        },500L)
+                    }else{
+                        phase("지도 초기화 실패 (${error.code})")
+                        status.text="지도 초기화 실패 (${error.code})"
+                    }
                 }
             }
-        }catch(e:Exception){status.text="지도 바인딩 실패: ${e.javaClass.simpleName}"}
+        }catch(e:Exception){failure("지도 바인딩 실패",e)}
+        catch(e:LinkageError){failure("지도 엔진 로딩 실패",e)}
         view.postDelayed({
-            if(!ready&&!isFinishing&&!isDestroyed&&map===view&&status.text=="v0.2.1 · 카카오 지도 로딩 중"){
+            if(!ready&&!isFinishing&&!isDestroyed&&map===view&&status.text=="v0.2.2 · 카카오 지도 로딩 중"){
                 status.text="지도 연결 지연 · 앱을 다시 실행하세요"
             }
         },15000L)
@@ -250,17 +285,19 @@ class KakaoActivity : Activity(), LocationListener {
     private fun moveTo(point:FloatPoint):Boolean{
         val view=map?:return false
         return try{
-            val camera=KNMapCameraUpdate.targetTo(point).zoomTo(1f).tiltTo(0f).bearingTo(0f)
+            phase("지도 카메라 이동 요청")
+            val camera=KNMapCameraUpdate.targetTo(point).zoomTo(1f).tiltTo(0f)
             // Do not synchronize with the SDK's own user location before its fix is ready.
             view.moveCamera(camera,false)
+            phase("지도 카메라 명령 전달 완료")
             true
         }catch(e:Exception){
-            status.text="지도 이동 실패: ${e.javaClass.simpleName}"
+            failure("지도 이동 실패",e)
             false
-        }
+        }catch(e:LinkageError){failure("지도 이동 실패",e);false}
     }
     private fun showTestPoint(){
-        if(moveTo(testPoint))status.text="지도 연결 완료 · 기본 테스트 위치 표시 요청"
+        if(moveTo(FloatPoint(321408f,532832f)))status.text="지도 연결 완료 · 기본 테스트 위치 표시 요청"
     }
     @SuppressLint("MissingPermission")
     private fun startGps(){
@@ -268,8 +305,9 @@ class KakaoActivity : Activity(), LocationListener {
         if(!hasPermission()){
             gpsStatus?.text="GPS: 정확한 위치 권한을 확인하세요";return
         }
-        if(!foreground)return
+        if(!foreground||isFinishing||isDestroyed)return
         try{
+            phase("GPS 수신 시작")
             manager.removeUpdates(this)
             val providers=listOf(LocationManager.GPS_PROVIDER,LocationManager.NETWORK_PROVIDER).filter{
                 manager.allProviders.contains(it)&&manager.isProviderEnabled(it)
@@ -296,14 +334,12 @@ class KakaoActivity : Activity(), LocationListener {
             val p=KNSDK.convertWGS84ToKATEC(f.longitude,f.latitude)
             val point=FloatPoint(p.x.toFloat(),p.y.toFloat())
             if(moveTo(point)){
-                map?.userLocation?.apply{
-                    isVisible=true
-                    coordinate=point
-                }
+                // Marker updates are deferred until the position/renderer contract is verified.
                 status.text="내 위치 이동 요청 · 경로 탐색 테스트"
                 followRequested=false
             }
-        }catch(e:Exception){status.text="현재 위치 표시 실패: ${e.javaClass.simpleName}"}
+        }catch(e:Exception){failure("현재 위치 표시 실패",e)}
+        catch(e:LinkageError){failure("현재 위치 표시 실패",e)}
     }
     override fun onLocationChanged(location:Location){
         if(!fresh(location)||!location.hasAccuracy())return
@@ -385,14 +421,28 @@ class KakaoActivity : Activity(), LocationListener {
             }
         }catch(e:Exception){busy=false;status.text="경로 요청 실패"}
     }
-    override fun onStart(){super.onStart();foreground=true;if(authenticated){KNSDK.handleWillEnterForeground();if(ready)startGps()}}
-    override fun onResume(){super.onResume();active=true;if(authenticated)KNSDK.handleDidBecomeActive()}
-    override fun onPause(){active=false;if(authenticated)KNSDK.handleWillResignActive();super.onPause()}
+    override fun onStart(){
+        super.onStart();foreground=true
+        if(authenticated&&map!=null){
+            sdkAction("지도 포그라운드 복귀"){KNSDK.handleWillEnterForeground()}
+            if(ready)startGps()
+        }
+    }
+    override fun onResume(){
+        super.onResume()
+        if(authenticated&&map!=null)sdkAction("지도 화면 재개"){KNSDK.handleDidBecomeActive()}
+    }
+    override fun onPause(){
+        if(authenticated&&map!=null&&!isFinishing)sdkAction("지도 화면 일시 정지"){KNSDK.handleWillResignActive()}
+        else if(authenticated&&map!=null)try{KNSDK.handleWillResignActive()}catch(_:Exception){}catch(_:LinkageError){}
+        super.onPause()
+    }
     override fun onStop(){
         foreground=false
         manager.removeUpdates(this);fix=null
         gpsStatus?.text="GPS: 일시 중지"
-        if(authenticated)KNSDK.handleDidEnterBackground()
+        if(authenticated&&map!=null&&!isFinishing)sdkAction("지도 백그라운드 전환"){KNSDK.handleDidEnterBackground()}
+        else if(authenticated&&map!=null)try{KNSDK.handleDidEnterBackground()}catch(_:Exception){}catch(_:LinkageError){}
         super.onStop()
     }
 }
