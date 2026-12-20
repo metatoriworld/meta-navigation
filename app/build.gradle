@@ -1,0 +1,29 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+}
+android {
+    namespace 'com.metatoriworld.metanavigation'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'com.metatoriworld.metanavigation'
+        minSdk 26
+        targetSdk 34
+        versionCode 1
+        versionName '0.1.0'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = '17' }
+}
+// The optional Kakao dependency is deliberately not part of the preview APK.
+// Resolve only when explicitly checking the SDK before implementing the live adapter.
+configurations { kakaoSdk }
+dependencies {
+    kakaoSdk 'com.kakaomobility.knsdk:knsdk:1.12.8-hotfix06'
+}
+tasks.register('verifyKakaoSdk') {
+    doLast { configurations.kakaoSdk.resolve().each { println it.name } }
+}
