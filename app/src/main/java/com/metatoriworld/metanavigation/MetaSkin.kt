@@ -18,3 +18,13 @@ data class MetaSkin(val id:String,val name:String,val night:Boolean,val color:In
         )
     }
 }
+
+/** Presentation only; no route or safety-warning logic. */
+enum class MetaLayout(val label:String,val detail:String,val directionSp:Float,val speedSp:Float,val journeySp:Float){
+    MAP("지도 중심","지도 영역 우선",23f,23f,14f),
+    BALANCED("균형형","기본 정보와 지도",24f,24f,15f),
+    LARGE("큰 안내판","회전 안내와 속도 크게",30f,30f,17f)
+}
+enum class MetaPanel(val label:String){
+    ROUNDED("라운드"), OUTLINE("컬러 테두리"), ACCENT("강조 색상"), SQUARE("각진 패널")
+}

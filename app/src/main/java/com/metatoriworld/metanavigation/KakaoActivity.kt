@@ -6,6 +6,7 @@ import android.app.Activity
 import androidx.appcompat.app.AppCompatActivity
 import androidx.activity.OnBackPressedCallback
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import java.io.File
@@ -80,6 +81,25 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         private var authenticated = false
     }
     private var selectedSkin=MetaSkin.ALL.first()
+    private var selectedLayout=MetaLayout.MAP
+    private var selectedPanel=MetaPanel.ROUNDED
+    private var speedAtRight=false
+    private var journeyAtTop=false
+    private var screenHeader:LinearLayout?=null
+    private var mapWorkspace:LinearLayout?=null
+    private var mapFrame:FrameLayout?=null
+    private var guidanceStack:LinearLayout?=null
+    private var controlsStack:LinearLayout?=null
+    private var sideScroll:ScrollView?=null
+    private var sideStack:LinearLayout?=null
+    private var sideHost:LinearLayout?=null
+    private var splitScreen:Boolean?=null
+    private var diagnosticsButton:Button?=null
+    private var searchControls:LinearLayout?=null
+    private var actionControls:LinearLayout?=null
+    private var recenterButton:Button?=null
+    private val compactButtons=mutableListOf<Button>()
+    private val mainGuideButtons=mutableListOf<Button>()
     private val bg get()=selectedSkin.shell
     private val fg get()=selectedSkin.foreground
     private val muted get()=selectedSkin.muted
@@ -231,6 +251,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
             updateSystemBars()
         }
         laneSignature=""
+        applyDisplaySettings()
         updateSkinButton()
         val applied=applyMapSkin()
         if(!applied&&ready)Toast.makeText(this,"화면 테마 변경 · 지도 스킨 적용 실패. 화면 상태를 확인하세요.",Toast.LENGTH_LONG).show()
@@ -247,8 +268,11 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         val options=arrayOf("테마: "+selectedSkin.name,"경로 색상: "+customColor,
             "내 차량 PNG 적용","차량 아이콘 크기: "+vehicleSizeLabel(),
             if(iconFile.isFile)"내 차량 아이콘 미리보기 / 복원" else "기본 차량 아이콘",
-            if(headingUp)"지도 방향: 진행 방향" else "지도 방향: 북쪽 고정")
-        AlertDialog.Builder(this).setTitle("META NAV 스킨").setItems(options){_,index->
+            if(headingUp)"지도 방향: 진행 방향" else "지도 방향: 북쪽 고정",
+            "화면 구성 · "+selectedLayout.label,"안내판 스타일 · "+selectedPanel.label,
+            if(speedAtRight)"속도계 위치: 오른쪽" else "속도계 위치: 왼쪽",
+            if(journeyAtTop)"도착 정보 위치: 상단" else "도착 정보 위치: 하단")
+        AlertDialog.Builder(this).setTitle("META NAV v0.6.0 스킨").setItems(options){_,index->
             when(index){
                 0->{
                     val values=MetaSkin.ALL
@@ -285,8 +309,49 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
                     if(usableFix()!=null)centerOnFix()
                     Toast.makeText(this,if(headingUp)"진행 방향 모드" else "북쪽 고정 모드",Toast.LENGTH_SHORT).show()
                 }
+                6->selectLayoutDialog()
+                7->selectPanelDialog()
+                8->{speedAtRight=!speedAtRight;saveDisplaySettings()}
+                9->{journeyAtTop=!journeyAtTop;saveDisplaySettings()}
             }
         }.setNegativeButton("닫기",null).show()
+    }
+    private fun readDisplaySettings(){
+        selectedLayout=MetaLayout.values().firstOrNull{it.name==skinPrefs.getString("screen_layout",null)}?:MetaLayout.MAP
+        selectedPanel=MetaPanel.values().firstOrNull{it.name==skinPrefs.getString("panel_style",null)}?:MetaPanel.ROUNDED
+        speedAtRight=skinPrefs.getBoolean("speed_right",false)
+        journeyAtTop=skinPrefs.getBoolean("journey_top",false)
+    }
+    private fun saveDisplaySettings(){
+        skinPrefs.edit().putString("screen_layout",selectedLayout.name)
+            .putString("panel_style",selectedPanel.name).putBoolean("speed_right",speedAtRight)
+            .putBoolean("journey_top",journeyAtTop).apply()
+        applyDisplaySettings()
+        updateGuideButton()
+    }
+    private fun selectLayoutDialog(){
+        if(guide!=null)return
+        val values=MetaLayout.values()
+        AlertDialog.Builder(this).setTitle("화면 구성")
+            .setSingleChoiceItems(values.map{it.label+" · "+it.detail}.toTypedArray(),selectedLayout.ordinal){d,i->
+                selectedLayout=values[i];saveDisplaySettings();d.dismiss()
+            }.setNegativeButton("취소",null).show()
+    }
+    private fun selectPanelDialog(){
+        if(guide!=null)return
+        val values=MetaPanel.values()
+        AlertDialog.Builder(this).setTitle("안내판 스타일")
+            .setSingleChoiceItems(values.map{it.label}.toTypedArray(),selectedPanel.ordinal){d,i->
+                selectedPanel=values[i];saveDisplaySettings();d.dismiss()
+            }.setNegativeButton("취소",null).show()
+    }
+    private fun showDiagnostics(){
+        if(guide!=null)return
+        refreshVoiceStatus()
+        AlertDialog.Builder(this).setTitle("지도 · 음성 진단")
+            .setMessage(listOf(gpsStatus?.text,voiceStatus?.text,status.text).filterNotNull().joinToString("\n"))
+            .setNegativeButton("닫기",null)
+            .setPositiveButton("음성 테스트"){_,_->testDeviceVoice()}.show()
     }
     private fun routeColorDialog(){
         val field=EditText(this).apply{
@@ -485,6 +550,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         voiceButton?.text = if (voice) "음성 켜짐" else "음성 꺼짐"
         refreshVoiceStatus()
         centerMarker?.visibility = if (followRequested) View.GONE else View.VISIBLE
+        updateMapVisibility()
     }
     private fun turnLabel(direction: KNDirection):String = when(direction.rgCode.value.toInt()) {
         0 -> "↑ 직진"
@@ -507,6 +573,11 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         else -> "다음 안내 확인"
     }
     private fun metres(m:Int):String=if(m<1000) "$m m" else String.format(Locale.KOREA,"%.1f km",m/1000f)
+    private fun tripSummary(name:String,remaining:Int,seconds:Int):String{
+        val eta=android.text.format.DateFormat.getTimeFormat(this)
+            .format(java.util.Date(System.currentTimeMillis()+seconds.toLong()*1000L))
+        return name.take(36)+"\n"+metres(remaining)+" · 약 "+((seconds.toLong()+59L)/60L)+"분 · "+eta+" 도착 예정"
+    }
     private fun requestGuide() {
         if (guide != null) { stopGuide("시험 안내 종료"); return }
         if (plannedTrip==null || busy || !ready) { status.text="경로 검색과 지도 로딩을 먼저 완료하세요"; return }
@@ -696,7 +767,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
             val remaining=trip?.remainDist()?.toInt()
             val time=trip?.remainTime()?.toInt()
             journeyText?.text=if(remaining!=null&&remaining>=0&&time!=null&&time>=0)
-                destinationName+" · "+metres(remaining)+" · 약 "+((time+59)/60)+"분"
+                tripSummary(destinationName,remaining,time)
                 else destinationName+" · 남은 거리/시간 대기"
         }
     }
@@ -726,6 +797,100 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
     }
     private fun dp(x:Int)=(x*resources.displayMetrics.density).roundToInt()
     private fun background(c:Int)=GradientDrawable().apply{setColor(c);cornerRadius=dp(14).toFloat()}
+    private fun guidePanelBackground()=GradientDrawable().apply{
+        setColor(if(selectedPanel==MetaPanel.ACCENT)mint else panel)
+        cornerRadius=dp(if(selectedPanel==MetaPanel.SQUARE)3 else 14).toFloat()
+        if(selectedPanel==MetaPanel.OUTLINE)setStroke(dp(2),mint)
+    }
+    private fun styleGuidePanel(view:TextView,size:Float){
+        view.textSize=size
+        view.setTextColor(if(selectedPanel==MetaPanel.ACCENT)selectedSkin.actionText else fg)
+        view.background=guidePanelBackground()
+        val pad=dp(if(selectedLayout==MetaLayout.MAP)6 else 9)
+        view.setPadding(dp(12),pad,dp(12),pad)
+    }
+    private fun updateMapVisibility(){
+        if(mapWorkspace==null)return
+        val compact=selectedLayout==MetaLayout.MAP
+        val shortWindow=resources.configuration.screenHeightDp<480
+        screenHeader?.visibility=if(compact||shortWindow)View.GONE else View.VISIBLE
+        gpsStatus?.visibility=if(guide==null&&!compact&&!shortWindow)View.VISIBLE else View.GONE
+        voiceStatus?.visibility=if(guide==null&&!compact&&!shortWindow)View.VISIBLE else View.GONE
+        diagnosticsButton?.visibility=if(guide==null)View.VISIBLE else View.GONE
+        val searches=searchControls
+        val actions=actionControls
+        val recenter=recenterButton
+        if(searches!=null&&actions!=null&&recenter!=null){
+            val combined=compact&&guide!=null
+            val target=if(combined)actions else searches
+            if(recenter.parent!==target){
+                (recenter.parent as? android.view.ViewGroup)?.removeView(recenter)
+                target.addView(recenter,0,LinearLayout.LayoutParams(0,dp(if(combined)52 else 48),1f).apply{marginEnd=dp(4)})
+            }
+            searches.visibility=if(combined)View.GONE else View.VISIBLE
+        }
+    }
+    private fun applyDisplaySettings(){
+        val workspace=mapWorkspace?:return
+        val frame=mapFrame?:return
+        val top=guidanceStack?:return
+        val bottom=controlsStack?:return
+        val side=sideStack?:return
+        val host=sideHost?:return
+        val config=resources.configuration
+        val split=config.screenWidthDp>=600&&config.screenWidthDp>config.screenHeightDp
+        val compact=selectedLayout==MetaLayout.MAP
+        val margin=dp(if(compact)4 else 8)
+        root.setPadding(dp(if(compact)4 else 12),dp(if(compact)4 else 8),dp(if(compact)4 else 12),dp(if(compact)4 else 10))
+        (status.layoutParams as? LinearLayout.LayoutParams)?.let{it.bottomMargin=margin;status.layoutParams=it}
+        // Only move the information panels, keeping the bound map frame attached.
+        if(split!=splitScreen){
+            fun detach(v:View){(v.parent as? android.view.ViewGroup)?.removeView(v)}
+            detach(top);detach(bottom);detach(host)
+            if(split){
+                workspace.orientation=LinearLayout.HORIZONTAL
+                side.addView(top,LinearLayout.LayoutParams(-1,-2))
+                host.addView(bottom,LinearLayout.LayoutParams(-1,-2))
+                workspace.addView(host,LinearLayout.LayoutParams(dp(300),-1))
+            }else{
+                workspace.orientation=LinearLayout.VERTICAL
+                workspace.addView(top,0,LinearLayout.LayoutParams(-1,-2))
+                workspace.addView(bottom,LinearLayout.LayoutParams(-1,-2))
+            }
+            splitScreen=split
+        }
+        frame.layoutParams=if(split)LinearLayout.LayoutParams(0,-1,1f) else LinearLayout.LayoutParams(-1,0,1f).apply{bottomMargin=margin}
+        if(split)host.layoutParams=LinearLayout.LayoutParams(dp((config.screenWidthDp*0.40f).roundToInt().coerceIn(270,380)),-1).apply{marginStart=margin}
+        journeyText?.let{journey->
+            val target=if(journeyAtTop)top else bottom
+            if(journey.parent!==target){
+                (journey.parent as? android.view.ViewGroup)?.removeView(journey)
+                target.addView(journey,if(journeyAtTop)1 else 0,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=margin})
+            }
+        }
+        directionText?.let{styleGuidePanel(it,selectedLayout.directionSp)}
+        speedText?.let{
+            styleGuidePanel(it,selectedLayout.speedSp)
+            it.layoutParams=FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM or (if(speedAtRight)Gravity.END else Gravity.START)).apply{
+                marginStart=dp(10);marginEnd=dp(10);bottomMargin=dp(10)
+            }
+        }
+        journeyText?.let{styleGuidePanel(it,selectedLayout.journeySp)}
+        nextDirectionText?.textSize=if(selectedLayout==MetaLayout.LARGE)18f else 15f
+        laneRow?.let{it.layoutParams=LinearLayout.LayoutParams(-1,dp(if(compact)48 else 58)).apply{bottomMargin=margin}}
+        junctionImage?.let{it.layoutParams=LinearLayout.LayoutParams(-1,dp(if(compact)88 else 112)).apply{bottomMargin=margin}}
+        compactButtons.forEach{button->
+            button.layoutParams?.let{it.height=dp(if(compact)48 else 52);button.layoutParams=it}
+        }
+        mainGuideButtons.forEach{button->
+            button.layoutParams?.let{it.height=dp(if(selectedLayout==MetaLayout.LARGE)58 else 52);button.layoutParams=it}
+        }
+        updateMapVisibility()
+    }
+    override fun onConfigurationChanged(newConfig:Configuration){
+        super.onConfigurationChanged(newConfig)
+        applyDisplaySettings()
+    }
     private fun txt(s:String,size:Float,color:Int=fg,bold:Boolean=false)=TextView(this).apply{
         val role=when(color){mint->1;muted->2;fg->3;else->0}
         text=s;textSize=size;setTextColor(color);setPadding(dp(8),dp(5),dp(8),dp(5))
@@ -741,6 +906,9 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
     private fun add(v:View){root.addView(v,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(8)})}
     private fun layout() {
         themedViews.clear();setupOnly.clear()
+        mapWorkspace=null;mapFrame=null;guidanceStack=null;controlsStack=null;sideScroll=null;sideStack=null;sideHost=null
+        splitScreen=null;compactButtons.clear();mainGuideButtons.clear()
+        diagnosticsButton=null;searchControls=null;actionControls=null;recenterButton=null
         root=LinearLayout(this).apply{
             orientation=LinearLayout.VERTICAL;setBackgroundColor(bg)
             setPadding(dp(12),dp(8),dp(12),dp(10))
@@ -749,7 +917,8 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         window.statusBarColor=bg;window.navigationBarColor=bg;updateSystemBars()
         val h=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL }
         h.addView(btn("‹ 뒤로"){closeMap()},LinearLayout.LayoutParams(dp(86),dp(48)))
-        h.addView(txt("META NAV · v0.5.1",20f,fg,true),LinearLayout.LayoutParams(0,-2,1f))
+        h.addView(txt("META NAV · v0.6.0",20f,fg,true),LinearLayout.LayoutParams(0,-2,1f))
+        screenHeader=h
         add(h)
         status=txt("",12f,mint,true).apply{background=background(panel);themedViews.add{background=background(panel)}}
         add(status)
@@ -763,7 +932,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         })
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         volumeControlStream=AudioManager.STREAM_MUSIC
-        selectedSkin=currentSkin();headingUp=skinPrefs.getBoolean("heading_up",true);loadVehicleIcon()
+        selectedSkin=currentSkin();headingUp=skinPrefs.getBoolean("heading_up",true);readDisplaySettings();loadVehicleIcon()
         manager=getSystemService(LOCATION_SERVICE) as LocationManager
         KakaoDiagnostics.installHandler(this)
         val interrupted=KakaoDiagnostics.last(this)
@@ -839,7 +1008,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
                 prefs.edit().putString("installation_id",it).apply()
             }
             phase("SDK 인증 요청")
-            KNSDK.initializeWithAppKey(value,"0.5.1",userId){error->
+            KNSDK.initializeWithAppKey(value,"0.6.0",userId){error->
                 runOnUiThread{
                     busy=false
                     if(isFinishing||isDestroyed)return@runOnUiThread
@@ -882,24 +1051,40 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
     private fun showMap(){
         layout()
         ready=false;busy=false;followRequested=true
-        status.text="v0.5.1 · 카카오 지도 로딩 중"
-        directionText=txt("목적지를 검색하세요",24f,fg,true).apply{background=background(panel);themedViews.add{background=background(panel)}}
-        add(directionText!!)
+        status.text="v0.6.0 · 카카오 지도 로딩 중"
+        val workspace=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL}
+        root.addView(workspace,LinearLayout.LayoutParams(-1,0,1f));mapWorkspace=workspace
+        val top=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL}
+        val bottom=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL}
+        guidanceStack=top;controlsStack=bottom
+        val frame=FrameLayout(this);mapFrame=frame
+        workspace.addView(frame,LinearLayout.LayoutParams(-1,0,1f))
+        val side=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL}
+        sideStack=side
+        val scroll=ScrollView(this).apply{isFillViewport=true;addView(side,FrameLayout.LayoutParams(-1,-2))}
+        sideScroll=scroll
+        sideHost=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;addView(scroll,LinearLayout.LayoutParams(-1,0,1f))}
+        fun put(parent:LinearLayout,v:View){parent.addView(v,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(4)})}
+        directionText=txt("목적지를 검색하세요",24f,fg,true).apply{background=background(panel);themedViews.add{styleGuidePanel(this,selectedLayout.directionSp)}}
+        put(top,directionText!!)
         nextDirectionText=txt("",15f,muted,true).apply{visibility=View.GONE}
-        add(nextDirectionText!!)
+        put(top,nextDirectionText!!)
         laneRow=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;visibility=View.GONE}
-        root.addView(laneRow,LinearLayout.LayoutParams(-1,dp(58)).apply{bottomMargin=dp(6)})
+        top.addView(laneRow,LinearLayout.LayoutParams(-1,dp(58)).apply{bottomMargin=dp(6)})
         junctionImage=ImageView(this).apply{visibility=View.GONE;scaleType=ImageView.ScaleType.FIT_CENTER;contentDescription="SDK 교차로 확대 이미지";setBackgroundColor(panel);themedViews.add{setBackgroundColor(panel)}}
-        root.addView(junctionImage,LinearLayout.LayoutParams(-1,dp(112)).apply{bottomMargin=dp(6)})
-        val frame=FrameLayout(this)
-        root.addView(frame,LinearLayout.LayoutParams(-1,0,1f).apply{bottomMargin=dp(8)})
+        top.addView(junctionImage,LinearLayout.LayoutParams(-1,dp(112)).apply{bottomMargin=dp(6)})
+        journeyText=txt("경로 미선택",14f,fg,true).apply{themedViews.add{styleGuidePanel(this,selectedLayout.journeySp)}}
+        put(bottom,journeyText!!)
         val controls=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL}
-        fun control(label:String,onlySetup:Boolean=false,action:()->Unit){
+        searchControls=controls
+        fun control(label:String,onlySetup:Boolean=false,action:()->Unit):Button{
             val button=btn(label,false,action)
             controls.addView(button,LinearLayout.LayoutParams(0,dp(48),1f).apply{marginEnd=dp(4)})
+            compactButtons.add(button)
             if(onlySetup)setupOnly.add(button)
+            return button
         }
-        control("내 위치"){
+        recenterButton=control("내 위치"){
             if(!ready){status.text="지도 엔진 연결 대기 중";return@control}
             followRequested=true
             updateGuideButton()
@@ -907,26 +1092,29 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         }
         control("주소 검색",true){if(guide!=null)status.text="안내를 종료하고 검색하세요" else searchDialog()}
         control("중심 경로",true){if(guide!=null)status.text="안내를 종료하고 검색하세요" else planCenter()}
-        add(controls)
+        put(bottom,controls)
         gpsStatus=txt("GPS: 대기 중",13f,muted)
-        add(gpsStatus!!);setupOnly.add(gpsStatus!!)
-        journeyText=txt("경로 미선택",14f,fg,true)
-        add(journeyText!!)
+        put(bottom,gpsStatus!!);setupOnly.add(gpsStatus!!)
         val guideControls=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL}
+        actionControls=guideControls
         guideButton=btn("안내 시작",true){requestGuide()}
         voiceButton=btn("음성 켜짐"){voice=!voice;sdkAction("음성 설정"){guide?.useDirSound=voice};updateGuideButton()}
         guideControls.addView(guideButton,LinearLayout.LayoutParams(0,dp(52),1.6f).apply{marginEnd=dp(4)})
         guideControls.addView(voiceButton,LinearLayout.LayoutParams(0,dp(52),1f))
-        add(guideControls)
+        mainGuideButtons.add(guideButton!!);mainGuideButtons.add(voiceButton!!)
+        put(bottom,guideControls)
         val audioRow=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL}
         voiceStatus=txt("SDK 음성 대기",12f,muted)
-        audioRow.addView(voiceStatus,LinearLayout.LayoutParams(0,-2,1f))
-        audioRow.addView(btn("음성 테스트"){testDeviceVoice()},LinearLayout.LayoutParams(dp(100),dp(48)))
+        put(bottom,voiceStatus!!);setupOnly.add(voiceStatus!!)
+        diagnosticsButton=btn("진단"){showDiagnostics()}
+        audioRow.addView(diagnosticsButton,LinearLayout.LayoutParams(0,dp(48),1f).apply{marginEnd=dp(4)})
         skinButton=btn("스킨 설정"){skinSettings()}
-        audioRow.addView(skinButton,LinearLayout.LayoutParams(dp(128),dp(48)).apply{marginStart=dp(4)})
+        audioRow.addView(skinButton,LinearLayout.LayoutParams(0,dp(48),1.7f))
+        compactButtons.add(diagnosticsButton!!);compactButtons.add(skinButton!!)
         updateSkinButton()
-        add(audioRow);setupOnly.add(audioRow)
-        add(txt("시험용 · 표지판 우선 · 정차 상태에서만 테스트",12f,muted))
+        put(bottom,audioRow);setupOnly.add(audioRow)
+        put(bottom,txt("시험용 · 표지판 우선 · 정차 상태에서만 테스트",12f,muted))
+        applyDisplaySettings()
         updateGuideButton()
         handler.removeCallbacks(tick);handler.post(tick)
         try{
@@ -937,7 +1125,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
             val center=txt("+",28f,mint,true).apply{gravity=Gravity.CENTER;setShadowLayer(3f,0f,0f,bg);themedViews.add{setShadowLayer(3f,0f,0f,bg)}}
             frame.addView(center,FrameLayout.LayoutParams(dp(50),dp(50),Gravity.CENTER))
             centerMarker=center
-            speedText=txt("— km/h",23f,fg,true).apply{background=background(panel);themedViews.add{background=background(panel)}}
+            speedText=txt("— km/h",23f,fg,true).apply{themedViews.add{styleGuidePanel(this,selectedLayout.speedSp)}}
             frame.addView(speedText,FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM or Gravity.START).apply{leftMargin=dp(10);bottomMargin=dp(10)})
             safetyText=txt("",15f,fg,true).apply{
                 visibility=View.GONE
@@ -949,6 +1137,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
                 if(event.actionMasked==MotionEvent.ACTION_DOWN){followRequested=false;updateGuideButton()}
                 false
             }
+            applyDisplaySettings()
             updateGuideButton()
             // Use the immediate binding order that reached the map in v0.2.0.
             bindMap(view)
@@ -982,7 +1171,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         }catch(e:Exception){failure("지도 바인딩 실패",e)}
         catch(e:LinkageError){failure("지도 엔진 로딩 실패",e)}
         view.postDelayed({
-            if(!ready&&!isFinishing&&!isDestroyed&&map===view&&status.text=="v0.5.1 · 카카오 지도 로딩 중"){
+            if(!ready&&!isFinishing&&!isDestroyed&&map===view&&status.text=="v0.6.0 · 카카오 지도 로딩 중"){
                 status.text="지도 연결 지연 · 앱을 다시 실행하세요"
             }
         },15000L)
@@ -1123,7 +1312,8 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
                                 if(displayedRoute===route) {
                                     plannedTrip=trip;destinationName=name
                                     directionText?.text="경로 선택 완료"
-                                    journeyText?.text=String.format(Locale.KOREA,"%s · %.1f km · 약 %d분",name,route.totalDist/1000f,(route.totalTime+59)/60)
+                                    journeyText?.text=if(route.totalDist>=0&&route.totalTime>=0)
+                                        tripSummary(name,route.totalDist.toInt(),route.totalTime.toInt()) else name+" · 거리/시간 대기"
                                     status.text="경로 미리보기 · 안내 시작 전"
                                 }
                             }
