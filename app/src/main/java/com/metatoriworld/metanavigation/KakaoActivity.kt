@@ -123,6 +123,29 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
     private var laneSignature=""
     private var headingUp=true
     private var lastTrustedHeading:Float?=null
+    private var drivingOverlay=false
+    private var driveInfoRow:LinearLayout?=null
+    private var drivePoint:FloatPoint?=null
+    private var driveAngle=0f
+    private var driveTarget:FloatPoint?=null
+    private var driveFrom:FloatPoint?=null
+    private var driveFromAngle=0f
+    private var driveTargetAngle=0f
+    private var driveStart=0L
+    private var driveDuration=0L
+    private var lastDisplayFix=0L
+    private val driveFrame=object:Runnable{
+        override fun run(){
+            if(guide==null||!foreground||!guideFresh())return
+            val from=driveFrom?:return
+            val target=driveTarget?:return
+            val t=DriveMotion.progress(SystemClock.elapsedRealtime()-driveStart,driveDuration)
+            val point=FloatPoint(DriveMotion.mix(from.x.toFloat(),target.x.toFloat(),t),
+                DriveMotion.mix(from.y.toFloat(),target.y.toFloat(),t))
+            val angle=DriveMotion.mixHeading(driveFromAngle,driveTargetAngle,t)
+            if(renderDrivePoint(point,angle)&&t<1f)handler.postDelayed(this,32L)
+        }
+    }
     private var vehicleBitmap:Bitmap?=null
     private var vehicleIconDirty=true
     private lateinit var root: LinearLayout
@@ -362,7 +385,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
             "화면 구성 · "+selectedLayout.label,"안내판 스타일 · "+selectedPanel.label,
             if(speedAtRight)"속도계 위치: 오른쪽" else "속도계 위치: 왼쪽",
             if(journeyAtTop)"도착 정보 위치: 상단" else "도착 정보 위치: 하단")
-        AlertDialog.Builder(this).setTitle("META NAV v0.8.0 스킨").setItems(options){_,index->
+        AlertDialog.Builder(this).setTitle("META NAV v0.8.1 스킨").setItems(options){_,index->
             when(index){
                 0->{
                     val values=MetaSkin.ALL
@@ -577,8 +600,13 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         if(item==null) {
             safetyText?.visibility=View.GONE;safetyText?.setTextColor(fg);return
         }
-        safetyText?.visibility=View.VISIBLE
         val(camera,dist)=item
+        // Keep active section warnings and violations visible; only distant ordinary points are deferred.
+        val lookAhead=if((sdkSpeedKph?:0)>=80)1000 else 550
+        if(dist>lookAhead && camera !is KNSafety_Section && !camera.onViolation){
+            safetyText?.visibility=View.GONE;return
+        }
+        safetyText?.visibility=View.VISIBLE
         val type=if(camera is KNSafety_Section) "구간 단속" else "앞 단속"
         val extra=if(camera is KNSafety_Section && camera.sectionAvrSpeed>0) "\n구간 평균 ${camera.sectionAvrSpeed} km/h" else ""
         safetyText?.text=(if(camera.isVariableSpeedLimit) "$type · 가변 제한 · "+metres(dist)
@@ -629,6 +657,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
     }
     private fun guideFresh() = health.fresh(SystemClock.elapsedRealtime())
     private fun showWaitingGuidance(){
+        handler.removeCallbacks(driveFrame)
         safetyText?.visibility=View.GONE;safetyText?.setTextColor(fg)
         hideExtraGuidance()
         sdkSpeedKph=null
@@ -675,7 +704,8 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         voiceButton?.text = if (voice) "음성 켜짐" else "음성 꺼짐"
         refreshVoiceStatus()
         centerMarker?.visibility = if (followRequested) View.GONE else View.VISIBLE
-        updateMapVisibility()
+        if(mapFrame!=null && drivingOverlay!=(guide!=null))applyDisplaySettings()
+        else updateMapVisibility()
     }
     private fun turnLabel(direction: KNDirection):String = when(direction.rgCode.value.toInt()) {
         0 -> "↑ 직진"
@@ -742,7 +772,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
             status.text="SDK 화면 활성화 실패 · 앱을 다시 열어 주세요";return
         }
         startSdkGps()
-        lastTrustedHeading=null;clearExtraGuidance()
+        lastTrustedHeading=null;resetDriveMotion();clearExtraGuidance()
         tts?.stop();ttsTesting=false;clearSafety()
         sdkVoiceEvents=0;voicePlaying=false;voiceMessage="SDK 음성 대기"
         directionText?.text="안내 준비 중"
@@ -776,7 +806,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
     private fun stopGuide(message:String, stopSdk:Boolean=true, keepDestination:Boolean=false) {
         val g=guide
         guide=null;health.end();nextTurn=null;sdkSpeedKph=null;routeFailureMessage=null
-        lastTrustedHeading=null;clearExtraGuidance()
+        lastTrustedHeading=null;resetDriveMotion();clearExtraGuidance()
         if(g!=null) {
             try { g.guideStateDelegate=null;g.locationGuideDelegate=null;g.routeGuideDelegate=null;g.safetyGuideDelegate=null;g.voiceGuideDelegate=null } catch(_:Exception){} catch(_:LinkageError){}
             if(stopSdk) try { g.stop() } catch(_:Exception){} catch(_:LinkageError){}
@@ -910,45 +940,42 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
             val distance=zone.fromLocation.distFromS-loc.distFromS
             messages.add(if(distance<=0)"현재 $label · 표지판 준수" else "${metres(distance)} 앞 $label")
         }
-        val caution=safetyData.filterIsInstance<KNSafety_Caution>().filter{!it.passed&&onRouteAhead(loc,it.location)}
+        val lookAhead=if((sdkSpeedKph?:0)>=80)1200 else 600
+        val caution=safetyData.filterIsInstance<KNSafety_Caution>().filter{!it.passed&&onRouteAhead(loc,it.location)&&it.location.distFromS-loc.distFromS<=lookAhead}
             .minByOrNull{it.location.distFromS}
         if(caution!=null){
             val label=cautionLabel(caution)
             if(messages.none{it.contains(label)})messages.add(metres(caution.location.distFromS-loc.distFromS)+" 앞 "+label)
         }
-        val event=extras?.roadEvents.orEmpty().filter{onRouteAhead(loc,it.location)}.minByOrNull{it.location.distFromS}
+        val event=extras?.roadEvents.orEmpty().filter{onRouteAhead(loc,it.location)&&it.location.distFromS-loc.distFromS<=lookAhead}.minByOrNull{it.location.distFromS}
         if(event!=null){
             val label=when(event.code){0->"사고";1->"공사";2->"행사";3->"통제";else->"도로 상황"}
             val restriction=when(event.type){1->" · 전면 통제";2->" · 부분 통제";else->""}
-            messages.add(metres(event.location.distFromS-loc.distFromS)+" 앞 "+label+restriction)
+            val message=metres(event.location.distFromS-loc.distFromS)+" 앞 "+label+restriction
+            if(event.type==1||event.type==2)messages.add(0,message) else messages.add(message)
         }
         // Safety notices take priority; show highway info only when space remains.
-        if(messages.size<2){
-            val hi=extras?.hipassInfo?.takeIf{onRouteAhead(loc,it.location)}
+        if(messages.isEmpty()){
+            val hi=extras?.hipassInfo?.takeIf{onRouteAhead(loc,it.location)&&it.location.distFromS-loc.distFromS<=lookAhead}
             if(hi!=null)messages.add(metres(hi.location.distFromS-loc.distFromS)+" 앞 하이패스 요금소 · 차로 표지 확인")
-            else{
-                val rest=extras?.hwInfo?.nearSas.orEmpty().filter{onRouteAhead(loc,it.location)&&!it.nodeName.isNullOrBlank()}
-                    .minByOrNull{it.location.distFromS}
-                val junction=extras?.hwInfo?.nearRgs.orEmpty().filter{onRouteAhead(loc,it.location)&&!it.nodeName.isNullOrBlank()}
-                    .minByOrNull{it.location.distFromS}
-                if(rest!=null)messages.add("다음 휴게소 "+rest.nodeName+" · "+metres(rest.location.distFromS-loc.distFromS))
-                else if(junction!=null)messages.add("다음 고속도로 지점 "+junction.nodeName+" · "+metres(junction.location.distFromS-loc.distFromS))
-            }
+
         }
         noticeText?.apply{
-            text=messages.take(3).joinToString("\n")
+            text=messages.take(2).joinToString("\n")
             visibility=if(messages.isEmpty())View.GONE else View.VISIBLE
         }
     }
     private fun showExtraGuidance(loc:KNLocation){
         val extras=routeExtras
         if(extras==null){hideExtraGuidance();return}
-        val next=extras.nextDirection?.takeIf{onRouteAhead(loc,it.location)}
+        val approach=if((sdkSpeedKph?:0)>=80)700 else 300
+        val currentNear=nextTurn?.takeIf{onRouteAhead(loc,it.location)}?.let{it.location.distFromS-loc.distFromS<=approach}==true
+        val next=extras.nextDirection?.takeIf{resources.configuration.screenHeightDp>=480&&currentNear&&onRouteAhead(loc,it.location)&&it.location.distFromS-loc.distFromS<=approach*2}
         nextDirectionText?.apply{
             visibility=if(next==null)View.GONE else View.VISIBLE
             text=next?.let{"다음  "+metres(it.location.distFromS-loc.distFromS)+" · "+turnLabel(it)}.orEmpty()
         }
-        val lane=extras.lane?.takeIf{onRouteAhead(loc,it.location)}
+        val lane=extras.lane?.takeIf{onRouteAhead(loc,it.location)&&it.location.distFromS-loc.distFromS<=approach}
         val infos=lane?.laneInfos.orEmpty()
         val row=laneRow
         if(row!=null){
@@ -966,7 +993,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
                         val active=recommended||direction.isNotEmpty()
                         val cell=TextView(this).apply{
                             val turns=laneArrows(info.turnType.toInt() and 63)
-                            text=turns+(if(direction.isNotEmpty())"\n"+(if(recommended)"추천 " else "안내 ")+direction else if(recommended)"\n추천" else if(info.busType.toInt()!=0)"\n버스" else "")
+                            text=turns+(if(direction.isNotEmpty()&&direction!=turns)"\n"+direction else if(info.busType.toInt()!=0)"\n버스" else "")
                             gravity=Gravity.CENTER;setPadding(dp(2),dp(5),dp(2),dp(5))
                             textSize=if(infos.size>7)11f else 14f
                             setTextColor(if(active)selectedSkin.actionText else fg)
@@ -980,7 +1007,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
                 row.visibility=View.VISIBLE
             }
         }
-        val bitmap=extras.imgDirection?.takeIf{onRouteAhead(loc,it.location)}?.directionImg?.takeIf{!it.isRecycled}
+        val bitmap=extras.imgDirection?.takeIf{infos.isEmpty()&&onRouteAhead(loc,it.location)&&it.location.distFromS-loc.distFromS<=approach&&resources.configuration.screenHeightDp>=600}?.directionImg?.takeIf{!it.isRecycled}
         junctionImage?.apply{
             if(bitmap==null){visibility=View.GONE;setImageDrawable(null)}
             else{setImageBitmap(bitmap);visibility=View.VISIBLE}
@@ -1010,8 +1037,6 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
             if(!matched.valid||!matched.posTrust||!matched.pos.x.isFinite()||!matched.pos.y.isFinite()){
                 waitForFix("도로 위치 매칭 대기");return
             }
-            val p=matched.pos
-            showPosition(FloatPoint(p.x.toFloat(),p.y.toFloat()), if(matched.angleTrust)matched.angle.toFloat() else null)
             if(loc==null||loc.route==null){waitForFix("경로 위치 확인 대기");return}
             val primary=guidance.routesOnGuide?.firstOrNull()
             if(primary!=null&&loc.route===primary&&displayedRoute!==primary)displayRoute(primary,true)
@@ -1022,6 +1047,8 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
             sdkLocationStage="SDK 안내 위치 정상"
             hadLiveFix=true
             sdkSpeedKph=raw.speed.takeIf{raw.speedTrust&&it>=0}
+            val p=matched.pos
+            animateDrivePosition(FloatPoint(p.x.toFloat(),p.y.toFloat()),if(matched.angleTrust)matched.angle.toFloat() else Float.NaN,sdkSpeedKph)
             retryButton?.visibility=View.GONE
             status.text="시험 안내 중 · 실차 검증 전"
             // Only trim the route with trustworthy, SDK-matched progress on the primary route.
@@ -1042,8 +1069,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
             val remaining=trip?.remainDist()?.toInt()
             val time=trip?.remainTime()?.toInt()
             journeyText?.text=if(remaining!=null&&remaining>=0&&time!=null&&time>=0)
-                tripSummary(destinationName,remaining,time)+
-                    (trip?.remainCost()?.takeIf{it>=0}?.let{" · 남은 통행료 "+String.format(Locale.KOREA,"%,d원",it)}?:"")
+                shortTripSummary(remaining,time)
                 else destinationName+" · 남은 거리/시간 대기"
         }
         if(!ok){
@@ -1051,6 +1077,49 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
             sdkFixFlags=status.text.toString()
             health.invalidateFix();showWaitingGuidance()
         }
+    }
+    private fun shortTripSummary(remaining:Int,seconds:Int):String{
+        val eta=android.text.format.DateFormat.getTimeFormat(this)
+            .format(java.util.Date(System.currentTimeMillis()+seconds.toLong()*1000L))
+        return metres(remaining)+" · "+((seconds.toLong()+59L)/60L)+"분\n"+eta+" 도착"
+    }
+    private fun resetDriveMotion(){
+        handler.removeCallbacks(driveFrame)
+        drivePoint=null;driveTarget=null;driveFrom=null;lastDisplayFix=0L;driveAngle=0f
+    }
+    private fun animateDrivePosition(point:FloatPoint,angle:Float,speed:Int?){
+        val now=SystemClock.elapsedRealtime()
+        val previous=drivePoint
+        val heading=DriveMotion.stableHeading(lastTrustedHeading?:Float.NaN,angle,speed)
+        if(heading.isFinite())lastTrustedHeading=heading
+        val targetAngle=lastTrustedHeading?:driveAngle
+        handler.removeCallbacks(driveFrame)
+        if(previous==null||lastDisplayFix==0L||now-lastDisplayFix>5000L){
+            renderDrivePoint(point,targetAngle)
+        }else{
+            driveFrom=previous
+            driveTarget=if(DriveMotion.holdStationary(point.x.toFloat()-previous.x.toFloat(),point.y.toFloat()-previous.y.toFloat(),speed))previous else point
+            driveFromAngle=driveAngle;driveTargetAngle=targetAngle
+            driveStart=now;driveDuration=DriveMotion.duration(now-lastDisplayFix)
+            handler.post(driveFrame)
+        }
+        lastDisplayFix=now
+    }
+    private fun renderDrivePoint(point:FloatPoint,angle:Float):Boolean{
+        val view=map?:return false
+        drivePoint=point;driveAngle=angle
+        try{
+            view.userLocation?.apply{coordinate=point;isVisible=true;this.angle=angle}
+            applyVehicleIcon()
+            if(followRequested){
+                // One frame updates both marker and camera from the same interpolated position.
+                val camera=KNMapCameraUpdate.targetTo(point).zoomTo(4f).tiltTo(0f)
+                    .bearingTo(if(headingUp)angle else 0f).anchorTo(FloatPoint(.5f,.36f))
+                view.moveCamera(camera,false,false)
+            }
+            return true
+        }catch(e:Exception){failure("주행 화면 이동 실패",e);handler.removeCallbacks(driveFrame);return false}
+        catch(e:LinkageError){failure("주행 화면 이동 실패",e);handler.removeCallbacks(driveFrame);return false}
     }
     private fun showPosition(point:FloatPoint,angle:Float?) {
         val view=map?:return
@@ -1092,7 +1161,8 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
     }
     private fun updateMapVisibility(){
         if(mapWorkspace==null)return
-        val compact=selectedLayout==MetaLayout.MAP
+        val compact=selectedLayout==MetaLayout.MAP||guide!=null
+        status.visibility=if(guide!=null)View.GONE else View.VISIBLE
         val shortWindow=resources.configuration.screenHeightDp<480
         screenHeader?.visibility=if(compact||shortWindow)View.GONE else View.VISIBLE
         gpsStatus?.visibility=if(guide==null&&!compact&&!shortWindow)View.VISIBLE else View.GONE
@@ -1119,16 +1189,23 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         val side=sideStack?:return
         val host=sideHost?:return
         val config=resources.configuration
-        val split=config.screenWidthDp>=600&&config.screenWidthDp>config.screenHeightDp
-        val compact=selectedLayout==MetaLayout.MAP
+        val driving=guide!=null
+        val split=!driving&&config.screenWidthDp>=600&&config.screenWidthDp>config.screenHeightDp
+        val compact=selectedLayout==MetaLayout.MAP||driving
         val margin=dp(if(compact)4 else 8)
+        val overlayChanged=driving!=drivingOverlay
+        drivingOverlay=driving
         root.setPadding(dp(if(compact)4 else 12),dp(if(compact)4 else 8),dp(if(compact)4 else 12),dp(if(compact)4 else 10))
         (status.layoutParams as? LinearLayout.LayoutParams)?.let{it.bottomMargin=margin;status.layoutParams=it}
         // Only move the information panels, keeping the bound map frame attached.
-        if(split!=splitScreen){
+        if(split!=splitScreen||overlayChanged){
             fun detach(v:View){(v.parent as? android.view.ViewGroup)?.removeView(v)}
             detach(top);detach(bottom);detach(host)
-            if(split){
+            if(driving){
+                workspace.orientation=LinearLayout.VERTICAL
+                frame.addView(top,FrameLayout.LayoutParams(dp((config.screenWidthDp*.54f).roundToInt().coerceAtMost(300)),-2,Gravity.TOP or Gravity.START).apply{marginStart=dp(8);topMargin=dp(8)})
+                frame.addView(bottom,FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM).apply{marginStart=dp(8);marginEnd=dp(8);bottomMargin=dp(4)})
+            }else if(split){
                 workspace.orientation=LinearLayout.HORIZONTAL
                 side.addView(top,LinearLayout.LayoutParams(-1,-2))
                 host.addView(bottom,LinearLayout.LayoutParams(-1,-2))
@@ -1140,31 +1217,52 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
             }
             splitScreen=split
         }
-        frame.layoutParams=if(split)LinearLayout.LayoutParams(0,-1,1f) else LinearLayout.LayoutParams(-1,0,1f).apply{bottomMargin=margin}
+        frame.layoutParams=if(split)LinearLayout.LayoutParams(0,-1,1f) else LinearLayout.LayoutParams(-1,0,1f).apply{bottomMargin=if(driving)0 else margin}
+        if(driving){
+            root.setPadding(0,0,0,0)
+            top.layoutParams=FrameLayout.LayoutParams(dp((config.screenWidthDp*.54f).roundToInt().coerceAtMost(300)),-2,Gravity.TOP or Gravity.START).apply{marginStart=dp(8);topMargin=dp(8)}
+        }
         if(split)host.layoutParams=LinearLayout.LayoutParams(dp((config.screenWidthDp*0.40f).roundToInt().coerceIn(270,380)),-1).apply{marginStart=margin}
+        val infoRow=driveInfoRow
+        if(infoRow!=null)infoRow.visibility=if(driving)View.VISIBLE else View.GONE
         journeyText?.let{journey->
-            val target=if(journeyAtTop)top else bottom
+            val target=if(driving&&infoRow!=null)infoRow else if(journeyAtTop)top else bottom
             if(journey.parent!==target){
                 (journey.parent as? android.view.ViewGroup)?.removeView(journey)
-                target.addView(journey,if(journeyAtTop)1 else 0,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=margin})
+                if(target===infoRow)target.addView(journey,LinearLayout.LayoutParams(0,-2,1f).apply{marginStart=dp(4)})
+                else target.addView(journey,if(journeyAtTop)1 else 0,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=margin})
             }
         }
-        directionText?.let{styleGuidePanel(it,selectedLayout.directionSp)}
+        directionText?.let{
+            styleGuidePanel(it,if(driving)20f else selectedLayout.directionSp)
+            it.maxLines=if(driving)2 else 5
+        }
         speedText?.let{
-            styleGuidePanel(it,selectedLayout.speedSp)
-            it.layoutParams=FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM or (if(speedAtRight)Gravity.END else Gravity.START)).apply{
-                marginStart=dp(10);marginEnd=dp(10);bottomMargin=dp(10)
+            styleGuidePanel(it,if(driving)19f else selectedLayout.speedSp)
+            if(driving&&infoRow!=null){
+                if(it.parent!==infoRow){(it.parent as? android.view.ViewGroup)?.removeView(it);infoRow.addView(it,0,LinearLayout.LayoutParams(-2,-2))}
+            }else{
+                if(it.parent!==frame){(it.parent as? android.view.ViewGroup)?.removeView(it);frame.addView(it)}
+                it.layoutParams=FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM or (if(speedAtRight)Gravity.END else Gravity.START)).apply{
+                    marginStart=dp(10);marginEnd=dp(10);bottomMargin=dp(10)
+                }
             }
         }
-        journeyText?.let{styleGuidePanel(it,selectedLayout.journeySp)}
+        journeyText?.let{styleGuidePanel(it,if(driving)13f else selectedLayout.journeySp);it.maxLines=if(driving)3 else 8}
+        safetyText?.let{
+            it.maxWidth=if(driving)dp((config.screenWidthDp*.40f).roundToInt()-12) else Int.MAX_VALUE
+            it.textSize=if(driving)13f else 15f
+        }
+        nextDirectionText?.let{it.background=if(driving)background(panel) else null}
+        noticeText?.maxLines=if(driving)3 else 8
         nextDirectionText?.textSize=if(selectedLayout==MetaLayout.LARGE)18f else 15f
-        laneRow?.let{it.layoutParams=LinearLayout.LayoutParams(-1,dp(if(compact)48 else 58)).apply{bottomMargin=margin}}
-        junctionImage?.let{it.layoutParams=LinearLayout.LayoutParams(-1,dp(if(compact)88 else 112)).apply{bottomMargin=margin}}
+        laneRow?.let{it.layoutParams=LinearLayout.LayoutParams(-1,dp(if(driving)42 else if(compact)48 else 58)).apply{bottomMargin=margin}}
+        junctionImage?.let{it.layoutParams=LinearLayout.LayoutParams(-1,dp(if(driving)66 else if(compact)88 else 112)).apply{bottomMargin=margin}}
         compactButtons.forEach{button->
             button.layoutParams?.let{it.height=dp(if(compact)48 else 52);button.layoutParams=it}
         }
         mainGuideButtons.forEach{button->
-            button.layoutParams?.let{it.height=dp(if(selectedLayout==MetaLayout.LARGE)58 else 52);button.layoutParams=it}
+            button.layoutParams?.let{it.height=dp(if(driving)48 else if(selectedLayout==MetaLayout.LARGE)58 else 52);button.layoutParams=it}
         }
         updateMapVisibility()
     }
@@ -1188,7 +1286,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
     private fun layout() {
         themedViews.clear();setupOnly.clear()
         mapWorkspace=null;mapFrame=null;guidanceStack=null;controlsStack=null;sideScroll=null;sideStack=null;sideHost=null
-        splitScreen=null;compactButtons.clear();mainGuideButtons.clear()
+        splitScreen=null;drivingOverlay=false;driveInfoRow=null;compactButtons.clear();mainGuideButtons.clear()
         diagnosticsButton=null;searchControls=null;actionControls=null;recenterButton=null
         root=LinearLayout(this).apply{
             orientation=LinearLayout.VERTICAL;setBackgroundColor(bg)
@@ -1198,7 +1296,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         window.statusBarColor=bg;window.navigationBarColor=bg;updateSystemBars()
         val h=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL }
         h.addView(btn("‹ 뒤로"){closeMap()},LinearLayout.LayoutParams(dp(86),dp(48)))
-        h.addView(txt("META NAV · v0.8.0",20f,fg,true),LinearLayout.LayoutParams(0,-2,1f))
+        h.addView(txt("META NAV · v0.8.1",20f,fg,true),LinearLayout.LayoutParams(0,-2,1f))
         screenHeader=h
         add(h)
         status=txt("",12f,mint,true).apply{
@@ -1334,7 +1432,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
     private fun showMap(){
         layout()
         ready=false;busy=false;followRequested=true
-        status.text="v0.8.0 · 카카오 지도 로딩 중"
+        status.text="v0.8.1 · 카카오 지도 로딩 중"
         val workspace=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL}
         root.addView(workspace,LinearLayout.LayoutParams(-1,0,1f));mapWorkspace=workspace
         val top=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL}
@@ -1363,6 +1461,8 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         top.addView(junctionImage,LinearLayout.LayoutParams(-1,dp(112)).apply{bottomMargin=dp(6)})
         journeyText=txt("경로 미선택",14f,fg,true).apply{themedViews.add{styleGuidePanel(this,selectedLayout.journeySp)}}
         put(bottom,journeyText!!)
+        driveInfoRow=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;visibility=View.GONE}
+        bottom.addView(driveInfoRow,0,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(4)})
         val controls=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL}
         searchControls=controls
         fun control(label:String,onlySetup:Boolean=false,action:()->Unit):Button{
@@ -1376,7 +1476,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
             if(!ready){status.text="지도 엔진 연결 대기 중";return@control}
             followRequested=true
             updateGuideButton()
-            if(usableFix()!=null||trustedSdkPoint()!=null)centerOnFix() else startGps()
+            if(drivePoint!=null||usableFix()!=null||trustedSdkPoint()!=null)centerOnFix() else startGps()
             if(guide==null&&trustedSdkPoint()==null)restartGps()
         }
         control("주소 검색",true){if(guide!=null)status.text="안내를 종료하고 검색하세요" else searchDialog()}
@@ -1407,7 +1507,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         compactButtons.add(diagnosticsButton!!);compactButtons.add(skinButton!!)
         updateSkinButton()
         put(bottom,audioRow);setupOnly.add(audioRow)
-        put(bottom,txt("시험용 · 표지판 우선 · 정차 상태에서만 테스트",12f,muted))
+        put(bottom,txt("시험용 · 표지판 우선 · 정차 상태에서만 테스트",10f,fg).apply{background=background(panel);themedViews.add{background=background(panel)}})
         applyDisplaySettings()
         updateGuideButton()
         handler.removeCallbacks(tick);handler.post(tick)
@@ -1468,7 +1568,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         }catch(e:Exception){failure("지도 바인딩 실패",e)}
         catch(e:LinkageError){failure("지도 엔진 로딩 실패",e)}
         view.postDelayed({
-            if(!ready&&!isFinishing&&!isDestroyed&&map===view&&status.text=="v0.8.0 · 카카오 지도 로딩 중"){
+            if(!ready&&!isFinishing&&!isDestroyed&&map===view&&status.text=="v0.8.1 · 카카오 지도 로딩 중"){
                 status.text="지도 연결 지연 · 앱을 다시 실행하세요"
             }
         },15000L)
@@ -1477,7 +1577,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         val view=map?:return false
         return try{
             phase("지도 카메라 이동 요청")
-            val camera=KNMapCameraUpdate.targetTo(point).zoomTo(4f).tiltTo(0f).bearingTo(heading?:0f)
+            val camera=KNMapCameraUpdate.targetTo(point).zoomTo(4f).tiltTo(0f).bearingTo(heading?:0f).anchorTo(FloatPoint(.5f,.5f))
             // Do not synchronize with the SDK's own user location before its fix is ready.
             // Explicit third parameter avoids the SDK's absent Kotlin default-argument bridge.
             view.moveCamera(camera,false,false)
@@ -1566,15 +1666,22 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         satelliteFix?.takeIf{fresh(it)&&it.hasAccuracy()&&it.accuracy<=50f}
             ?: fix?.takeIf{fresh(it)&&it.hasAccuracy()&&it.accuracy<=100f}
     private fun centerOnFix(){
+        if(guide!=null&&drivePoint!=null){
+            drivePoint?.let{renderDrivePoint(it,driveAngle)}
+            return
+        }
         val f=usableFix()
         try{
             val point=trustedSdkPoint()?:f?.let{
                 val p=KNSDK.convertWGS84ToKATEC(it.longitude,it.latitude)
                 FloatPoint(p.x.toFloat(),p.y.toFloat())
             }?:return
-            if(guide==null||!guideFresh()) {
-                showPosition(point,if(f!=null&&f.hasBearing()&&f.hasSpeed()&&f.speed>1f) f.bearing else null)
-            }
+            if(guide!=null){
+                // Do not alternate between a coarse Android fix and a trusted SDK road fix.
+                if(guideFresh())drivePoint?.let{renderDrivePoint(it,driveAngle)}
+                else if(!hadLiveFix&&drivePoint==null&&f!=null&&f.provider==LocationManager.GPS_PROVIDER&&f.accuracy<=25f)
+                    showPosition(point,if(f.hasBearing()&&f.hasSpeed()&&f.speed>2f)f.bearing else null)
+            }else showPosition(point,if(f!=null&&f.hasBearing()&&f.hasSpeed()&&f.speed>1f) f.bearing else null)
         }catch(e:Exception){failure("현재 위치 표시 실패",e)}
         catch(e:LinkageError){failure("현재 위치 표시 실패",e)}
     }
@@ -1593,7 +1700,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         if(previous==null||location.accuracy<=previous.accuracy||location.provider==previous.provider)fix=location
         val selected=usableFix()
         gpsStatus?.text=androidGpsSummary()+"\n"+sdkGpsSummary()
-        if(ready&&followRequested&&selected!=null&&(guide==null||!guideFresh()))centerOnFix()
+        if(ready&&followRequested&&selected!=null&&guide==null)centerOnFix()
     }
     override fun onProviderDisabled(provider:String){
         if(fix?.provider==provider)fix=null
@@ -1677,7 +1784,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
             val region=KNMapCoordinateRegion.initWithRoute(listOf(route))
             val padding=dp(20).toFloat()
             val rect=RectF(padding,padding,view.width-padding,view.height-padding)
-            view.moveCamera(KNMapCameraUpdate.fitTo(region,rect).tiltTo(0f).bearingTo(0f),false,false)
+            view.moveCamera(KNMapCameraUpdate.fitTo(region,rect).tiltTo(0f).bearingTo(0f).anchorTo(FloatPoint(.5f,.5f)),false,false)
         }
     }
     private fun activateRoute(destination:Destination,choice:RouteChoice){
@@ -1844,3 +1951,4 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         super.onDestroy()
     }
 }
+
