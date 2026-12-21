@@ -132,6 +132,16 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
     private var busy = false
     private var pendingKey: String? = null
     private var foreground = false
+    private var resumed = false
+    private var sdkForeground = false
+    private var sdkActive = false
+    private var sdkLocationCount = 0
+    private var sdkRouteCount = 0
+    private var sdkLastLocationCallback = 0L
+    private var sdkLocationStage = "SDK 위치 콜백 대기"
+    private var sdkFixFlags = "원본/매칭/경로 대기"
+    private var initialTripPreview = ""
+    private var guideStartedAt = 0L
     private var gpsStatus: TextView? = null
     private var followRequested = true
     private var plannedTrip: KNTrip? = null
@@ -301,7 +311,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
             "화면 구성 · "+selectedLayout.label,"안내판 스타일 · "+selectedPanel.label,
             if(speedAtRight)"속도계 위치: 오른쪽" else "속도계 위치: 왼쪽",
             if(journeyAtTop)"도착 정보 위치: 상단" else "도착 정보 위치: 하단")
-        AlertDialog.Builder(this).setTitle("META NAV v0.7.0 스킨").setItems(options){_,index->
+        AlertDialog.Builder(this).setTitle("META NAV v0.7.1 스킨").setItems(options){_,index->
             when(index){
                 0->{
                     val values=MetaSkin.ALL
@@ -375,12 +385,15 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
             }.setNegativeButton("취소",null).show()
     }
     private fun showDiagnostics(){
-        if(guide!=null)return
         refreshVoiceStatus()
-        AlertDialog.Builder(this).setTitle("지도 · 음성 진단")
-            .setMessage(listOf(gpsStatus?.text,voiceStatus?.text,status.text).filterNotNull().joinToString("\n"))
+        val dialog=AlertDialog.Builder(this).setTitle("지도 · 안내 진단")
+            .setMessage(listOf(gpsStatus?.text,voiceStatus?.text,status.text,
+                "SDK 화면: ${if(sdkForeground) "전경" else "대기"} / ${if(sdkActive) "활성" else "비활성"}",
+                "위치 콜백 ${sdkLocationCount}회 · 경로 콜백 ${sdkRouteCount}회",
+                sdkFixFlags,sdkLocationStage).filterNotNull().joinToString("\n"))
             .setNegativeButton("닫기",null)
-            .setPositiveButton("음성 테스트"){_,_->testDeviceVoice()}.show()
+        if(guide==null)dialog.setPositiveButton("음성 테스트"){_,_->testDeviceVoice()}
+        dialog.show()
     }
     private fun routeColorDialog(){
         val field=EditText(this).apply{
@@ -560,14 +573,35 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
                 safetyText?.visibility=View.GONE;safetyText?.setTextColor(fg)
                 hideExtraGuidance()
             }
-            if (guide != null && !rerouting && !guideFresh()) {
-                directionText?.text = "GPS 안내 신호 대기"
-                journeyText?.text = destinationName + " · 남은 거리/시간 대기"
+            if (guide != null && guidanceReady && !rerouting && !guideFresh()) {
+                showWaitingGuidance()
             }
             handler.postDelayed(this,1000L)
         }
     }
     private fun guideFresh() = !rerouting && lastGuideFix > 0 && SystemClock.elapsedRealtime()-lastGuideFix <= 5000L
+    private fun showWaitingGuidance(){
+        val now=SystemClock.elapsedRealtime()
+        val stale=sdkLastLocationCallback>0 && now-sdkLastLocationCallback>5000L
+        directionText?.text=when{
+            !sdkActive -> "SDK 활성화 대기"
+            sdkLocationCount==0 -> "SDK 위치 수신 대기"
+            stale -> "SDK 위치 신호 끊김"
+            else -> sdkLocationStage
+        }
+        journeyText?.text=if(initialTripPreview.isNotBlank())
+            "출발 전 경로 예상 · 실시간 아님\n"+initialTripPreview
+        else destinationName+" · 남은 거리/시간 대기"
+        val androidFix=usableFix()
+        val gps=if(androidFix!=null)"GPS ±${androidFix.accuracy.roundToInt()}m" else "GPS 대기"
+        val elapsed=((now-guideStartedAt).coerceAtLeast(0L))/1000L
+        status.text="$gps · SDK 위치 $sdkLocationCount / 경로 $sdkRouteCount · ${elapsed}s\n$sdkFixFlags"
+    }
+    private fun resetGuideDiagnostics(){
+        sdkLocationCount=0;sdkRouteCount=0;sdkLastLocationCallback=0L
+        sdkLocationStage="SDK 위치 콜백 대기";sdkFixFlags="원본/매칭/경로 대기"
+        guideStartedAt=SystemClock.elapsedRealtime()
+    }
     private fun refreshTelemetry() {
         val f = latestGps?.takeIf { fresh(it) && SystemClock.elapsedRealtimeNanos()-it.elapsedRealtimeNanos <= 5_000_000_000L }
         val kph = f?.takeIf { it.hasSpeed() && it.speed.isFinite() && it.speed >= 0f }?.speed?.times(3.6f)?.roundToInt()
@@ -641,11 +675,17 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         val trip=plannedTrip ?: return
         if(!foreground||guide!=null||usableFix()==null)return
         lastGuideFix=0L;nextTurn=null;guidanceReady=false;rerouting=false
+        resetGuideDiagnostics()
+        val preview=displayedRoute
+        initialTripPreview=if(preview!=null)tripSummary(destinationName,preview.totalDist,preview.totalTime) else ""
+        if(!syncSdkLifecycle()||!sdkActive){
+            status.text="SDK 화면 활성화 실패 · 앱을 다시 열어 주세요";return
+        }
         lastTrustedHeading=null;clearExtraGuidance()
         tts?.stop();ttsTesting=false;clearSafety()
         sdkVoiceEvents=0;voicePlaying=false;voiceMessage="SDK 음성 대기"
         directionText?.text="안내 준비 중"
-        journeyText?.text=destinationName+" · 안내 데이터 대기"
+        journeyText?.text=if(initialTripPreview.isNotBlank())"출발 전 경로 예상 · 실시간 아님\n"+initialTripPreview else destinationName+" · 안내 데이터 대기"
         val ok=sdkAction("시험 안내 시작") {
             val g=KNSDK.sharedGuidance() ?: error("SDK guidance unavailable")
             guide=g
@@ -685,8 +725,12 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
     override fun guidanceGuideStarted(guidance:KNGuidance) {
         if(guide!==guidance)return
         guidanceReady=true
-        guidance.routesOnGuide?.firstOrNull()?.let{displayRoute(it,true)}
+        guidance.routesOnGuide?.firstOrNull()?.let{
+            displayRoute(it,true)
+            initialTripPreview=tripSummary(destinationName,it.totalDist,it.totalTime)
+        }
         status.text="시험 안내 중 · 실차 검증 전"
+        if(!guideFresh())showWaitingGuidance()
         updateGuideButton()
     }
     override fun guidanceGuideEnded(guidance:KNGuidance) {
@@ -728,7 +772,9 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         directionText?.text="정차 후 경로를 다시 검색하세요"
     }
     override fun guidanceDidUpdateRouteGuide(guidance:KNGuidance,routeGuide:KNGuide_Route) {
-        if(guide!==guidance||rerouting)return
+        if(guide!==guidance)return
+        sdkRouteCount++
+        if(rerouting)return
         nextTurn=routeGuide.curDirection
         routeExtras=routeGuide
     }
@@ -867,17 +913,27 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         }
     }
     override fun guidanceDidUpdateLocation(guidance:KNGuidance,locationGuide:KNGuide_Location) {
-        if(guide!==guidance||!foreground||!guidanceReady)return
-        sdkAction("SDK 위치 안내 갱신") {
+        if(guide!==guidance||!foreground)return
+        sdkLocationCount++
+        sdkLastLocationCallback=SystemClock.elapsedRealtime()
+        val ok=sdkAction("SDK 위치 안내 갱신") {
             val matched=locationGuide.gpsMatched
             val raw=locationGuide.gpsOrigin
-            if(!matched.valid||!matched.posTrust||!raw.valid||!raw.posTrust)return
+            val loc=locationGuide.locationForPrimaryRoute
+            val rawFlag=if(!raw.valid)"무효" else if(!raw.posTrust)"미신뢰" else "정상"
+            val matchedFlag=if(!matched.valid)"무효" else if(!matched.posTrust)"미신뢰" else "정상"
+            sdkFixFlags="원본 $rawFlag · 매칭 $matchedFlag · 경로 ${if(loc?.route!=null)"있음" else "없음"}"
+            if(!guidanceReady){sdkLocationStage="SDK 안내 시작 대기";return}
+            if(rerouting){sdkLocationStage="경로 재확인 중";return}
+            // Keep safety/turn data hidden until SDK position and primary route are trustworthy.
+            if(!raw.valid||!raw.posTrust){sdkLocationStage="SDK 원본 위치 신뢰 대기";lastGuideFix=0L;return}
+            if(!matched.valid||!matched.posTrust){sdkLocationStage="SDK 도로 매칭 대기";lastGuideFix=0L;return}
             val p=matched.pos
             showPosition(FloatPoint(p.x.toFloat(),p.y.toFloat()), if(matched.angleTrust)matched.angle.toFloat() else null)
-            if(rerouting)return
-            val loc=locationGuide.locationForPrimaryRoute ?: return
-            if(loc.route==null)return
+            if(loc==null||loc.route==null){sdkLocationStage="SDK 경로 위치 대기";lastGuideFix=0L;return}
+            sdkLocationStage="SDK 안내 위치 정상"
             lastGuideFix=SystemClock.elapsedRealtime()
+            status.text="시험 안내 중 · 실차 검증 전"
             // Only trim the route with trustworthy, SDK-matched progress on the primary route.
             if(loc.route!=null&&loc.route===displayedRoute) {
                 sdkAction("통과 경로 제거"){map?.cullPassedRoute(loc,false)}
@@ -899,6 +955,11 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
                 tripSummary(destinationName,remaining,time)+
                     (trip?.remainCost()?.takeIf{it>=0}?.let{" · 남은 통행료 "+String.format(Locale.KOREA,"%,d원",it)}?:"")
                 else destinationName+" · 남은 거리/시간 대기"
+        }
+        if(!ok){
+            sdkLocationStage="SDK 위치 처리 오류"
+            sdkFixFlags=status.text.toString()
+            lastGuideFix=0L
         }
     }
     private fun showPosition(point:FloatPoint,angle:Float?) {
@@ -1047,10 +1108,13 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         window.statusBarColor=bg;window.navigationBarColor=bg;updateSystemBars()
         val h=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL }
         h.addView(btn("‹ 뒤로"){closeMap()},LinearLayout.LayoutParams(dp(86),dp(48)))
-        h.addView(txt("META NAV · v0.7.0",20f,fg,true),LinearLayout.LayoutParams(0,-2,1f))
+        h.addView(txt("META NAV · v0.7.1",20f,fg,true),LinearLayout.LayoutParams(0,-2,1f))
         screenHeader=h
         add(h)
-        status=txt("",12f,mint,true).apply{background=background(panel);themedViews.add{background=background(panel)}}
+        status=txt("",12f,mint,true).apply{
+            background=background(panel);themedViews.add{background=background(panel)}
+            setOnClickListener{if(map!=null)showDiagnostics()}
+        }
         add(status)
     }
     override fun onCreate(savedInstanceState:Bundle?){
@@ -1138,7 +1202,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
                 prefs.edit().putString("installation_id",it).apply()
             }
             phase("SDK 인증 요청")
-            KNSDK.initializeWithAppKey(value,"0.7.0",userId){error->
+            KNSDK.initializeWithAppKey(value,"0.7.1",userId){error->
                 runOnUiThread{
                     busy=false
                     if(isFinishing||isDestroyed)return@runOnUiThread
@@ -1151,8 +1215,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
                         phase("SDK 인증 성공")
                         try{
                             key.text.clear()
-                            // No synthetic foreground/resume calls during first authentication.
-                            // The actual activity lifecycle handles transitions after the map is opened.
+                            // Authentication can finish after Activity.onResume; synchronize on map binding.
                             showAuthenticated()
                         }catch(e:Exception){failure("인증 후 화면 전환",e)}
                         catch(e:LinkageError){failure("인증 후 화면 전환",e)}
@@ -1181,7 +1244,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
     private fun showMap(){
         layout()
         ready=false;busy=false;followRequested=true
-        status.text="v0.7.0 · 카카오 지도 로딩 중"
+        status.text="v0.7.1 · 카카오 지도 로딩 중"
         val workspace=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL}
         root.addView(workspace,LinearLayout.LayoutParams(-1,0,1f));mapWorkspace=workspace
         val top=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL}
@@ -1298,7 +1361,10 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
                             if(isFinishing||isDestroyed||map!==view||!ready)return@postDelayed
                             applyMapSkin()
                             if(usableFix()!=null)centerOnFix() else showTestPoint()
-                            if(foreground)startGps()
+                            if(foreground){
+                                syncSdkLifecycle()
+                                startGps()
+                            }
                         },500L)
                     }else{
                         phase("지도 초기화 실패 (${error.code})")
@@ -1309,7 +1375,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         }catch(e:Exception){failure("지도 바인딩 실패",e)}
         catch(e:LinkageError){failure("지도 엔진 로딩 실패",e)}
         view.postDelayed({
-            if(!ready&&!isFinishing&&!isDestroyed&&map===view&&status.text=="v0.7.0 · 카카오 지도 로딩 중"){
+            if(!ready&&!isFinishing&&!isDestroyed&&map===view&&status.text=="v0.7.1 · 카카오 지도 로딩 중"){
                 status.text="지도 연결 지연 · 앱을 다시 실행하세요"
             }
         },15000L)
@@ -1380,7 +1446,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         if(previous==null||location.accuracy<=previous.accuracy||location.provider==previous.provider)fix=location
         val selected=usableFix()
         gpsStatus?.text=if(selected!=null)"GPS: 수신 완료 · 오차 약 ${selected.accuracy.roundToInt()}m" else "GPS: 정확도 개선 대기 · 약 ${location.accuracy.roundToInt()}m"
-        if(ready&&followRequested&&selected!=null&&guide==null)centerOnFix()
+        if(ready&&followRequested&&selected!=null&&(guide==null||!guideFresh()))centerOnFix()
     }
     override fun onProviderDisabled(provider:String){if(fix?.provider==provider)fix=null;gpsStatus?.text="GPS: 위치 제공자 변경 · $provider"}
     override fun onProviderEnabled(provider:String){if(ready)startGps()}
@@ -1545,21 +1611,37 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         }
         query(0)
     }
+    // Sync once per real lifecycle state, including the first authenticated map.
+    private fun syncSdkLifecycle():Boolean{
+        if(!authenticated||!ready||map==null||!foreground)return false
+        if(!sdkForeground){
+            if(!sdkAction("SDK 포그라운드 진입"){KNSDK.handleWillEnterForeground()})return false
+            sdkForeground=true
+        }
+        if(resumed&&!sdkActive){
+            if(!sdkAction("SDK 화면 활성화"){KNSDK.handleDidBecomeActive()})return false
+            sdkActive=true
+        }
+        return true
+    }
     override fun onStart(){
         super.onStart();foreground=true
         if(map!=null){handler.removeCallbacks(tick);handler.post(tick)}
-        if(authenticated&&map!=null){
-            sdkAction("지도 포그라운드 복귀"){KNSDK.handleWillEnterForeground()}
-            if(ready)startGps()
+        if(authenticated&&ready&&map!=null){
+            syncSdkLifecycle()
+            startGps()
         }
     }
     override fun onResume(){
-        super.onResume()
-        if(authenticated&&map!=null)sdkAction("지도 화면 재개"){KNSDK.handleDidBecomeActive()}
+        super.onResume();resumed=true
+        if(authenticated&&ready&&map!=null)syncSdkLifecycle()
     }
     override fun onPause(){
-        if(authenticated&&map!=null&&!isFinishing)sdkAction("지도 화면 일시 정지"){KNSDK.handleWillResignActive()}
-        else if(authenticated&&map!=null)try{KNSDK.handleWillResignActive()}catch(_:Exception){}catch(_:LinkageError){}
+        resumed=false
+        if(sdkActive){
+            sdkAction("SDK 화면 일시 정지"){KNSDK.handleWillResignActive()}
+            sdkActive=false
+        }
         super.onPause()
     }
     override fun onStop(){
@@ -1574,8 +1656,10 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         if(guide!=null)stopGuide("화면 이탈로 안내 종료 · 경로 다시 검색")
         manager.removeUpdates(this);fix=null;latestGps=null
         gpsStatus?.text="GPS: 일시 중지"
-        if(authenticated&&map!=null&&!isFinishing)sdkAction("지도 백그라운드 전환"){KNSDK.handleDidEnterBackground()}
-        else if(authenticated&&map!=null)try{KNSDK.handleDidEnterBackground()}catch(_:Exception){}catch(_:LinkageError){}
+        if(sdkForeground){
+            sdkAction("SDK 백그라운드 전환"){KNSDK.handleDidEnterBackground()}
+            sdkForeground=false
+        }
         super.onStop()
     }
     override fun onDestroy(){
