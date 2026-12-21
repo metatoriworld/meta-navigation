@@ -132,9 +132,62 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         return if(skinPrefs.contains("route_color"))base.copy(color=skinPrefs.getInt("route_color",base.color)) else base
     }
     private fun updateSkinButton(){skinButton?.text="스킨 · "+selectedSkin.name}
+    // Pixel dimensions sent to the SDK, independently of the imported PNG resolution.
+    private val vehicleSizes=listOf(112,168,224,280,336)
+    private val vehicleSize get()=skinPrefs.getInt("vehicle_size_px",224).let{if(it in vehicleSizes)it else 224}
+    private fun vehicleSizeLabel(px:Int=vehicleSize)="${px*100/112}%"
+    // Remove empty transparent canvas so the visible vehicle actually fills the chosen size.
+    private fun trimVehicle(source:Bitmap):Bitmap?{
+        var left=source.width
+        var top=source.height
+        var right=-1
+        var bottom=-1
+        val row=IntArray(source.width)
+        for(y in 0 until source.height){
+            source.getPixels(row,0,source.width,0,y,source.width,1)
+            for(x in row.indices){
+                if((row[x] ushr 24)>8){
+                    left=minOf(left,x);right=maxOf(right,x)
+                    top=minOf(top,y);bottom=maxOf(bottom,y)
+                }
+            }
+        }
+        if(right<left||bottom<top)return null
+        // Preserve a small border for soft alpha edges.
+        left=(left-2).coerceAtLeast(0);top=(top-2).coerceAtLeast(0)
+        right=(right+2).coerceAtMost(source.width-1);bottom=(bottom+2).coerceAtMost(source.height-1)
+        return Bitmap.createBitmap(source,left,top,right-left+1,bottom-top+1)
+    }
+    private fun scaleVehicle(source:Bitmap,maxPixels:Int):Bitmap {
+        val scale=maxPixels.toFloat()/maxOf(source.width,source.height)
+        return Bitmap.createScaledBitmap(source,(source.width*scale).roundToInt().coerceAtLeast(1),
+            (source.height*scale).roundToInt().coerceAtLeast(1),true)
+    }
     private fun loadVehicleIcon(){
-        vehicleBitmap=if(iconFile.isFile)BitmapFactory.decodeFile(iconFile.absolutePath) else null
+        // Old versions stored only a small bitmap; these can be enlarged too.
+        // Import the original again for sharp rendering at a larger size.
+        val source=if(iconFile.isFile)BitmapFactory.decodeFile(iconFile.absolutePath) else null
+        val trimmed=source?.let{trimVehicle(it)}
+        val rendered=trimmed?.let{scaleVehicle(it,vehicleSize)}
+        if(trimmed!=null&&trimmed!==source&&trimmed!==rendered)trimmed.recycle()
+        if(source!=null&&source!==rendered)source.recycle()
+        // The SDK may still hold the previously applied bitmap; don't recycle it here.
+        vehicleBitmap=rendered
         vehicleIconDirty=true
+    }
+    private fun vehicleSizeDialog(){
+        if(!iconFile.isFile){
+            Toast.makeText(this,"먼저 내 차량 PNG를 적용하세요",Toast.LENGTH_SHORT).show();return
+        }
+        AlertDialog.Builder(this).setTitle("차량 아이콘 크기")
+            .setSingleChoiceItems(vehicleSizes.map{vehicleSizeLabel(it)}.toTypedArray(),
+                vehicleSizes.indexOf(vehicleSize)){dialog,index->
+                skinPrefs.edit().putInt("vehicle_size_px",vehicleSizes[index]).apply()
+                loadVehicleIcon()
+                val applied=applyVehicleIcon()
+                dialog.dismiss()
+                Toast.makeText(this,if(applied)"차량 크기 ${vehicleSizeLabel()} 적용" else "차량 크기 저장 · 지도 준비 후 적용",Toast.LENGTH_SHORT).show()
+            }.setNegativeButton("취소",null).show()
     }
     private fun applyVehicleIcon():Boolean{
         if(!ready)return false
@@ -192,7 +245,8 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         if(guide!=null){Toast.makeText(this,"안내 종료 후 스킨을 변경하세요",Toast.LENGTH_SHORT).show();return}
         val customColor=String.format(Locale.US,"#%06X",selectedSkin.color and 0xFFFFFF)
         val options=arrayOf("테마: "+selectedSkin.name,"경로 색상: "+customColor,
-            "내 차량 PNG 적용",if(iconFile.isFile)"내 차량 아이콘 미리보기 / 복원" else "기본 차량 아이콘",
+            "내 차량 PNG 적용","차량 아이콘 크기: "+vehicleSizeLabel(),
+            if(iconFile.isFile)"내 차량 아이콘 미리보기 / 복원" else "기본 차량 아이콘",
             if(headingUp)"지도 방향: 진행 방향" else "지도 방향: 북쪽 고정")
         AlertDialog.Builder(this).setTitle("META NAV 스킨").setItems(options){_,index->
             when(index){
@@ -211,7 +265,8 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
                     val intent=Intent(Intent.ACTION_OPEN_DOCUMENT).apply{addCategory(Intent.CATEGORY_OPENABLE);type="image/png"}
                     try{startActivityForResult(intent,410)}catch(_:Exception){Toast.makeText(this,"이미지 선택기를 열 수 없습니다",Toast.LENGTH_SHORT).show()}
                 }
-                3->{
+                3->vehicleSizeDialog()
+                4->{
                     val image=ImageView(this).apply{
                         adjustViewBounds=true;scaleType=ImageView.ScaleType.FIT_CENTER
                         setImageBitmap(vehicleBitmap);setBackgroundColor(panel)
@@ -223,7 +278,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
                         iconFile.delete();loadVehicleIcon();applyVehicleIcon()
                     }.show()
                 }
-                4->{
+                5->{
                     headingUp=!headingUp
                     skinPrefs.edit().putBoolean("heading_up",headingUp).apply()
                     lastTrustedHeading=null
@@ -269,15 +324,25 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
             contentResolver.openInputStream(uri)?.use{BitmapFactory.decodeStream(it,null,bounds)}
             if(bounds.outWidth<=0||bounds.outHeight<=0||bounds.outMimeType!="image/png")error("PNG required")
             var sample=1
-            while(maxOf(bounds.outWidth,bounds.outHeight)/sample>512)sample*=2
-            val source=contentResolver.openInputStream(uri)?.use{BitmapFactory.decodeStream(it,null,BitmapFactory.Options().apply{inSampleSize=sample})}?:error("decode failed")
-            val scale=(112f/maxOf(source.width,source.height)).coerceAtMost(1f)
-            val resized=Bitmap.createScaledBitmap(source,(source.width*scale).roundToInt().coerceAtLeast(1),(source.height*scale).roundToInt().coerceAtLeast(1),true)
+            while(maxOf(bounds.outWidth,bounds.outHeight)/sample>1024)sample*=2
+            val source=contentResolver.openInputStream(uri)?.use{BitmapFactory.decodeStream(it,null,BitmapFactory.Options().apply{inSampleSize=sample;inPreferredConfig=Bitmap.Config.ARGB_8888})}?:error("decode failed")
+            var trimmed:Bitmap?=null
+            var resized:Bitmap?=null
             val temp=File(filesDir,"vehicle_skin.tmp")
-            temp.outputStream().use{if(!resized.compress(Bitmap.CompressFormat.PNG,100,it))error("write failed")}
-            if(!temp.renameTo(iconFile))error("save failed")
-            if(resized!==source)resized.recycle()
-            source.recycle()
+            try{
+                val cropped=trimVehicle(source)?:error("empty PNG")
+                trimmed=cropped
+                // Keep a higher-resolution copy for later resizing; do not save the rendered icon.
+                val master=if(maxOf(cropped.width,cropped.height)>512)scaleVehicle(cropped,512) else cropped
+                resized=master
+                temp.outputStream().use{if(!master.compress(Bitmap.CompressFormat.PNG,100,it))error("write failed")}
+                if(!temp.renameTo(iconFile))error("save failed")
+            }finally{
+                if(resized!=null&&resized!==trimmed&&resized!==source)resized.recycle()
+                if(trimmed!=null&&trimmed!==source)trimmed.recycle()
+                source.recycle()
+                temp.delete()
+            }
             loadVehicleIcon()
             val applied=applyVehicleIcon()
             Toast.makeText(this,if(applied)"차량 아이콘 적용" else "차량 PNG 저장 · 위치 아이콘 준비 후 적용",Toast.LENGTH_LONG).show()
@@ -684,7 +749,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         window.statusBarColor=bg;window.navigationBarColor=bg;updateSystemBars()
         val h=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL }
         h.addView(btn("‹ 뒤로"){closeMap()},LinearLayout.LayoutParams(dp(86),dp(48)))
-        h.addView(txt("META NAV · v0.5.0",20f,fg,true),LinearLayout.LayoutParams(0,-2,1f))
+        h.addView(txt("META NAV · v0.5.1",20f,fg,true),LinearLayout.LayoutParams(0,-2,1f))
         add(h)
         status=txt("",12f,mint,true).apply{background=background(panel);themedViews.add{background=background(panel)}}
         add(status)
@@ -774,7 +839,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
                 prefs.edit().putString("installation_id",it).apply()
             }
             phase("SDK 인증 요청")
-            KNSDK.initializeWithAppKey(value,"0.5.0",userId){error->
+            KNSDK.initializeWithAppKey(value,"0.5.1",userId){error->
                 runOnUiThread{
                     busy=false
                     if(isFinishing||isDestroyed)return@runOnUiThread
@@ -817,7 +882,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
     private fun showMap(){
         layout()
         ready=false;busy=false;followRequested=true
-        status.text="v0.5.0 · 카카오 지도 로딩 중"
+        status.text="v0.5.1 · 카카오 지도 로딩 중"
         directionText=txt("목적지를 검색하세요",24f,fg,true).apply{background=background(panel);themedViews.add{background=background(panel)}}
         add(directionText!!)
         nextDirectionText=txt("",15f,muted,true).apply{visibility=View.GONE}
@@ -917,7 +982,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         }catch(e:Exception){failure("지도 바인딩 실패",e)}
         catch(e:LinkageError){failure("지도 엔진 로딩 실패",e)}
         view.postDelayed({
-            if(!ready&&!isFinishing&&!isDestroyed&&map===view&&status.text=="v0.5.0 · 카카오 지도 로딩 중"){
+            if(!ready&&!isFinishing&&!isDestroyed&&map===view&&status.text=="v0.5.1 · 카카오 지도 로딩 중"){
                 status.text="지도 연결 지연 · 앱을 다시 실행하세요"
             }
         },15000L)
