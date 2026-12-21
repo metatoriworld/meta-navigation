@@ -149,7 +149,7 @@ class KakaoActivity : Activity(), LocationListener, KNGuidance_GuideStateDelegat
         directionText?.text="안내 준비 중"
         journeyText?.text=destinationName+" · 안내 데이터 대기"
         val ok=sdkAction("시험 안내 시작") {
-            val g=KNSDK.sharedGuidance()
+            val g=KNSDK.sharedGuidance() ?: error("SDK guidance unavailable")
             guide=g
             g.guideStateDelegate=this
             g.locationGuideDelegate=this
