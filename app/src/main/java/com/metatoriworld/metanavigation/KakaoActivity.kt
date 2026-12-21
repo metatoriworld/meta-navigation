@@ -60,6 +60,11 @@ import com.kakaomobility.knsdk.guidance.knguidance.routeguide.objects.KNMultiRou
 import com.kakaomobility.knsdk.trip.kntrip.KNTrip
 import com.kakaomobility.knsdk.trip.kntrip.knroute.KNRoute
 import com.kakaomobility.knsdk.KNRoutePriority
+import com.kakaomobility.knsdk.KNRouteAvoidOption
+import com.kakaomobility.knsdk.KNSafetyZoneType
+import com.kakaomobility.knsdk.guidance.knguidance.safetyguide.objects.KNSafety_Caution
+import com.kakaomobility.knsdk.map.knmaprenderer.objects.KNMapCoordinateRegion
+import android.graphics.RectF
 import com.kakaomobility.knsdk.common.objects.KNPOI
 import com.kakaomobility.knsdk.common.util.FloatPoint
 import com.kakaomobility.knsdk.map.knmaprenderer.objects.KNMapCameraUpdate
@@ -130,6 +135,26 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
     private var gpsStatus: TextView? = null
     private var followRequested = true
     private var plannedTrip: KNTrip? = null
+    private data class Destination(val name:String,val x:Int,val y:Int)
+    private data class RouteChoice(val trip:KNTrip,val route:KNRoute,val priority:KNRoutePriority,val avoid:Int)
+    private val navPrefs by lazy{getSharedPreferences("navigation_options",MODE_PRIVATE)}
+    private val priorities=listOf(
+        KNRoutePriority.KNRoutePriority_Recommand to "추천 경로",
+        KNRoutePriority.KNRoutePriority_Time to "시간 우선",
+        KNRoutePriority.KNRoutePriority_Distance to "거리 우선",
+        KNRoutePriority.KNRoutePriority_HighWay to "고속도로 우선",
+        KNRoutePriority.KNRoutePriority_WideWay to "큰길 우선"
+    )
+    private fun priorityLabel(p:KNRoutePriority)=priorities.firstOrNull{it.first==p}?.second?:"경로"
+    private val preferredPriority get()=priorities.firstOrNull{it.first.name==navPrefs.getString("priority",null)}?.first?:priorities.first().first
+    private val avoidOptions get()=if(navPrefs.getBoolean("avoid_toll",false))KNRouteAvoidOption.KNRouteAvoidOption_Fare.value.toInt() else 0
+    private var selectedPriority=KNRoutePriority.KNRoutePriority_Recommand
+    private var selectedAvoid=0
+    private var currentDestination:Destination?=null
+    private var routeRequestId=0L
+    private var routeRequestRunning=false
+    private var noticeText:TextView?=null
+    private val trafficColors get()=navPrefs.getBoolean("traffic_colors",true)
     private var destinationName = ""
     private var guide: KNGuidance? = null
     private var guidanceReady = false
@@ -226,12 +251,16 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         if(!ready)return false
         return try{
             view.mapTheme=mapTheme()
-            val theme=if(selectedSkin.night)KNMapRouteTheme.driveNight() else KNMapRouteTheme.driveDay()
-            // A fixed route color is a skin, not an indicator of traffic congestion.
-            // Leave the SDK's road-closure color unchanged.
-            theme.lineColors.apply{
-                normal=selectedSkin.color;unknown=selectedSkin.color
-                trafficJamModerate=selectedSkin.color;trafficJamHeavy=selectedSkin.color;trafficJamVeryHeavy=selectedSkin.color
+            val theme=if(trafficColors){
+                if(selectedSkin.night)KNMapRouteTheme.trafficNight() else KNMapRouteTheme.trafficDay()
+            }else{
+                (if(selectedSkin.night)KNMapRouteTheme.driveNight() else KNMapRouteTheme.driveDay()).apply{
+                    // Fixed color mode is explicit; never replace SDK road-closure colors.
+                    lineColors.apply{
+                        normal=selectedSkin.color;unknown=selectedSkin.color
+                        trafficJamModerate=selectedSkin.color;trafficJamHeavy=selectedSkin.color;trafficJamVeryHeavy=selectedSkin.color
+                    }
+                }
             }
             val properties=view.routeProperties?:KNMapRouteProperties()
             properties.theme=theme
@@ -264,7 +293,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
     }
     private fun skinSettings(){
         if(guide!=null){Toast.makeText(this,"안내 종료 후 스킨을 변경하세요",Toast.LENGTH_SHORT).show();return}
-        val customColor=String.format(Locale.US,"#%06X",selectedSkin.color and 0xFFFFFF)
+        val customColor=if(trafficColors)"교통정보" else String.format(Locale.US,"#%06X",selectedSkin.color and 0xFFFFFF)
         val options=arrayOf("테마: "+selectedSkin.name,"경로 색상: "+customColor,
             "내 차량 PNG 적용","차량 아이콘 크기: "+vehicleSizeLabel(),
             if(iconFile.isFile)"내 차량 아이콘 미리보기 / 복원" else "기본 차량 아이콘",
@@ -272,7 +301,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
             "화면 구성 · "+selectedLayout.label,"안내판 스타일 · "+selectedPanel.label,
             if(speedAtRight)"속도계 위치: 오른쪽" else "속도계 위치: 왼쪽",
             if(journeyAtTop)"도착 정보 위치: 상단" else "도착 정보 위치: 하단")
-        AlertDialog.Builder(this).setTitle("META NAV v0.6.0 스킨").setItems(options){_,index->
+        AlertDialog.Builder(this).setTitle("META NAV v0.7.0 스킨").setItems(options){_,index->
             when(index){
                 0->{
                     val values=MetaSkin.ALL
@@ -361,7 +390,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         }
         val dialog=AlertDialog.Builder(this).setTitle("경로선 색상").setMessage("고정 표시 색상입니다. 교통 혼잡도를 의미하지 않습니다.")
             .setView(field).setNegativeButton("취소",null)
-            .setNeutralButton("테마 기본색"){_,_->skinPrefs.edit().remove("route_color").apply();refreshSkin()}
+            .setNeutralButton("교통정보 색상"){_,_->navPrefs.edit().putBoolean("traffic_colors",true).apply();refreshSkin()}
             .setPositiveButton("적용",null).create()
         dialog.setOnShowListener{
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener{
@@ -374,6 +403,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
                     field.error="지도에서 잘 보이는 색상을 선택하세요";return@setOnClickListener
                 }
                 skinPrefs.edit().putInt("route_color",color).apply()
+                navPrefs.edit().putBoolean("traffic_colors",false).apply()
                 refreshSkin();dialog.dismiss()
             }
         }
@@ -483,8 +513,9 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         safetyText?.visibility=View.VISIBLE
         val(camera,dist)=item
         val type=if(camera is KNSafety_Section) "구간 단속" else "앞 단속"
-        safetyText?.text=if(camera.isVariableSpeedLimit) "$type · 가변 제한 · "+metres(dist)
-            else "$type ${camera.speedLimit} km/h · "+metres(dist)
+        val extra=if(camera is KNSafety_Section && camera.sectionAvrSpeed>0) "\n구간 평균 ${camera.sectionAvrSpeed} km/h" else ""
+        safetyText?.text=(if(camera.isVariableSpeedLimit) "$type · 가변 제한 · "+metres(dist)
+            else "$type ${camera.speedLimit} km/h · "+metres(dist))+extra
         safetyText?.setTextColor(if(camera.onViolation) selectedSkin.warning else fg)
     }
     private fun displayRoute(route:KNRoute,force:Boolean=false) {
@@ -567,7 +598,27 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         12 -> "↗ 오른쪽 진입"
         14 -> "고가도로"
         15 -> "지하차도"
-        16,17 -> "측면도로"
+        16 -> "고가도로 옆길"
+        17 -> "지하차도 옆길"
+        in 18..29 -> "${direction.rgCode.value.toInt()-17}시 방향"
+        in 30..41 -> "회전 교차로 · ${direction.rgCode.value.toInt()-29}시 방향"
+        42 -> "도시고속도로 진출"
+        43 -> "↖ 왼쪽 도시고속도로 진출"
+        44 -> "↗ 오른쪽 도시고속도로 진출"
+        45 -> "도시고속도로 진입"
+        46 -> "↖ 왼쪽 도시고속도로 진입"
+        47 -> "↗ 오른쪽 도시고속도로 진입"
+        48 -> "↖ 왼쪽 고속도로 분기"
+        49 -> "↗ 오른쪽 고속도로 분기"
+        61 -> "페리 진입"
+        62 -> "페리 진출"
+        in 70..81 -> "회전교차로 · ${direction.rgCode.value.toInt()-69}시 방향"
+        82 -> "왼쪽 도로 직진"
+        83 -> "오른쪽 도로 직진"
+        84 -> "요금소"
+        85 -> "하이패스 요금소"
+        86 -> "분기 후 합류"
+        100 -> "출발지"
         101 -> "목적지"
         1000 -> "경유지"
         else -> "다음 안내 확인"
@@ -608,7 +659,10 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
             followRequested=true
             centerOnFix()
             status.text="시험 안내 · SDK 응답 대기"
-            g.startWithTrip(trip,KNRoutePriority.KNRoutePriority_Recommand,0)
+            g.startWithTrip(trip,selectedPriority,selectedAvoid)
+            handler.postDelayed({
+                if(guide===g&&!guidanceReady)stopGuide("SDK 안내 시작 응답 지연 · 경로를 다시 검색하세요")
+            },20000L)
         }
         if (!ok) stopGuide("시험 안내 시작 실패 · 다시 경로를 검색하세요")
         updateGuideButton()
@@ -621,7 +675,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
             try { g.guideStateDelegate=null;g.locationGuideDelegate=null;g.routeGuideDelegate=null;g.safetyGuideDelegate=null;g.voiceGuideDelegate=null } catch(_:Exception){} catch(_:LinkageError){}
             if(stopSdk) try { g.stop() } catch(_:Exception){} catch(_:LinkageError){}
         }
-        plannedTrip=null
+        plannedTrip=null;currentDestination=null
         clearSafety();clearRoute();voicePlaying=false;voiceMessage="SDK 음성 대기"
         directionText?.text="목적지를 다시 검색하세요"
         journeyText?.text="경로 미선택"
@@ -647,7 +701,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
     override fun guidanceDidUpdateIndoorRoute(guidance:KNGuidance,route:KNRoute?) = Unit
     override fun guidanceDidUpdateRoutes(guidance:KNGuidance,routes:List<KNRoute>,multiRouteInfo:KNMultiRouteInfo?) {
         if(guide!==guidance)return
-        routes.firstOrNull()?.let { route -> displayRoute(route) }
+        routes.firstOrNull()?.let { route -> displayRoute(route,true) }
     }
     override fun guidanceOutOfRoute(guidance:KNGuidance) {
         if(guide!==guidance)return
@@ -681,6 +735,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
     private fun hideExtraGuidance(){
         laneRow?.visibility=View.GONE
         nextDirectionText?.visibility=View.GONE
+        noticeText?.visibility=View.GONE
         junctionImage?.visibility=View.GONE
         junctionImage?.setImageDrawable(null)
     }
@@ -692,6 +747,78 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
     private fun laneArrows(mask:Int):String {
         val arrows=listOf("↶","↰","↖","↑","↗","↱")
         return arrows.filterIndexed{i,_->mask and (1 shl i)!=0}.joinToString(" ").ifEmpty{"—"}
+    }
+    private fun cautionLabel(safety:KNSafety_Caution):String{
+        return when(safety.code.value.toInt()){
+            0,16,21,22,23->"사고 다발 구간"
+            1->"급커브 주의"
+            2->"낙석 주의"
+            3,31->"안개 주의"
+            4->"추락 위험 주의"
+            5->"미끄러운 도로"
+            6->"과속방지턱"
+            10->"철길 건널목"
+            11->"어린이 보호구역"
+            12->"도로 폭 좁아짐"
+            13->"급경사 내리막"
+            14->"야생동물 주의"
+            15->"졸음쉼터"
+            17->"오르막 구간"
+            18->"주의 신호"
+            20->"무정차 요금소"
+            24,32->"결빙 주의"
+            28->if(safety.limit>0)"높이 제한 "+String.format(Locale.KOREA,"%.2f m",safety.limit/100f) else "높이 제한"
+            29->if(safety.limit>0)"중량 제한 "+String.format(Locale.KOREA,"%.1f t",safety.limit/10f) else "중량 제한"
+            40->"지하차도 침수 주의"
+            else->"안전운행 주의"
+        }
+    }
+    private fun showRoadNotices(loc:KNLocation){
+        val messages=mutableListOf<String>()
+        val extras=routeExtras
+        val zone=extras?.safetyZones.orEmpty().filter{
+            it.fromLocation.route===loc.route&&it.toLocation.route===loc.route&&
+                it.toLocation.distFromS>=loc.distFromS&&it.fromLocation.distFromS-loc.distFromS<=500
+        }.minByOrNull{it.fromLocation.distFromS}
+        if(zone!=null){
+            val label=when(zone.safetyZoneType){
+                KNSafetyZoneType.KNSafetyZoneType_SchoolZone->"어린이 보호구역"
+                KNSafetyZoneType.KNSafetyZoneType_SilverZone->"노인 보호구역"
+                KNSafetyZoneType.KNSafetyZoneType_HandicappedZone->"장애인 보호구역"
+                else->"보호구역"
+            }
+            val distance=zone.fromLocation.distFromS-loc.distFromS
+            messages.add(if(distance<=0)"현재 $label · 표지판 준수" else "${metres(distance)} 앞 $label")
+        }
+        val caution=safetyData.filterIsInstance<KNSafety_Caution>().filter{!it.passed&&onRouteAhead(loc,it.location)}
+            .minByOrNull{it.location.distFromS}
+        if(caution!=null){
+            val label=cautionLabel(caution)
+            if(messages.none{it.contains(label)})messages.add(metres(caution.location.distFromS-loc.distFromS)+" 앞 "+label)
+        }
+        val event=extras?.roadEvents.orEmpty().filter{onRouteAhead(loc,it.location)}.minByOrNull{it.location.distFromS}
+        if(event!=null){
+            val label=when(event.code){0->"사고";1->"공사";2->"행사";3->"통제";else->"도로 상황"}
+            val restriction=when(event.type){1->" · 전면 통제";2->" · 부분 통제";else->""}
+            messages.add(metres(event.location.distFromS-loc.distFromS)+" 앞 "+label+restriction)
+        }
+        // Safety notices take priority; show highway info only when space remains.
+        if(messages.size<2){
+            val hi=extras?.hipassInfo?.takeIf{onRouteAhead(loc,it.location)}
+            if(hi!=null)messages.add(metres(hi.location.distFromS-loc.distFromS)+" 앞 하이패스 요금소 · 차로 표지 확인")
+            else{
+                val rest=extras?.hwInfo?.nearSas.orEmpty().filter{onRouteAhead(loc,it.location)&&!it.nodeName.isNullOrBlank()}
+                    .minByOrNull{it.location.distFromS}
+                val junction=extras?.hwInfo?.nearRgs.orEmpty().filter{onRouteAhead(loc,it.location)&&!it.nodeName.isNullOrBlank()}
+                    .minByOrNull{it.location.distFromS}
+                if(rest!=null)messages.add("다음 휴게소 "+rest.nodeName+" · "+metres(rest.location.distFromS-loc.distFromS))
+                else if(junction!=null)messages.add("다음 고속도로 지점 "+junction.nodeName+" · "+metres(junction.location.distFromS-loc.distFromS))
+            }
+        }
+        noticeText?.apply{
+            text=messages.take(3).joinToString("\n")
+            visibility=if(messages.isEmpty())View.GONE else View.VISIBLE
+        }
     }
     private fun showExtraGuidance(loc:KNLocation){
         val extras=routeExtras
@@ -749,6 +876,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
             showPosition(FloatPoint(p.x.toFloat(),p.y.toFloat()), if(matched.angleTrust)matched.angle.toFloat() else null)
             if(rerouting)return
             val loc=locationGuide.locationForPrimaryRoute ?: return
+            if(loc.route==null)return
             lastGuideFix=SystemClock.elapsedRealtime()
             // Only trim the route with trustworthy, SDK-matched progress on the primary route.
             if(loc.route!=null&&loc.route===displayedRoute) {
@@ -757,6 +885,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
             safetyData=guidance.safetyGuide?.safetiesOnGuide.orEmpty()
             refreshSafety(loc)
             showExtraGuidance(loc)
+            showRoadNotices(loc)
             val direction=nextTurn
             val dist=direction?.takeIf{loc.route!=null&&it.location.route===loc.route}?.let { loc.distToLocation(it.location).toInt() }
             directionText?.text=if(direction!=null&&dist!=null&&dist>=0) {
@@ -767,7 +896,8 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
             val remaining=trip?.remainDist()?.toInt()
             val time=trip?.remainTime()?.toInt()
             journeyText?.text=if(remaining!=null&&remaining>=0&&time!=null&&time>=0)
-                tripSummary(destinationName,remaining,time)
+                tripSummary(destinationName,remaining,time)+
+                    (trip?.remainCost()?.takeIf{it>=0}?.let{" · 남은 통행료 "+String.format(Locale.KOREA,"%,d원",it)}?:"")
                 else destinationName+" · 남은 거리/시간 대기"
         }
     }
@@ -917,7 +1047,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         window.statusBarColor=bg;window.navigationBarColor=bg;updateSystemBars()
         val h=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL }
         h.addView(btn("‹ 뒤로"){closeMap()},LinearLayout.LayoutParams(dp(86),dp(48)))
-        h.addView(txt("META NAV · v0.6.0",20f,fg,true),LinearLayout.LayoutParams(0,-2,1f))
+        h.addView(txt("META NAV · v0.7.0",20f,fg,true),LinearLayout.LayoutParams(0,-2,1f))
         screenHeader=h
         add(h)
         status=txt("",12f,mint,true).apply{background=background(panel);themedViews.add{background=background(panel)}}
@@ -1008,7 +1138,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
                 prefs.edit().putString("installation_id",it).apply()
             }
             phase("SDK 인증 요청")
-            KNSDK.initializeWithAppKey(value,"0.6.0",userId){error->
+            KNSDK.initializeWithAppKey(value,"0.7.0",userId){error->
                 runOnUiThread{
                     busy=false
                     if(isFinishing||isDestroyed)return@runOnUiThread
@@ -1051,7 +1181,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
     private fun showMap(){
         layout()
         ready=false;busy=false;followRequested=true
-        status.text="v0.6.0 · 카카오 지도 로딩 중"
+        status.text="v0.7.0 · 카카오 지도 로딩 중"
         val workspace=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL}
         root.addView(workspace,LinearLayout.LayoutParams(-1,0,1f));mapWorkspace=workspace
         val top=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL}
@@ -1069,6 +1199,11 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         put(top,directionText!!)
         nextDirectionText=txt("",15f,muted,true).apply{visibility=View.GONE}
         put(top,nextDirectionText!!)
+        noticeText=txt("",13f,fg,true).apply{
+            visibility=View.GONE;background=background(panel)
+            themedViews.add{background=background(panel)}
+        }
+        put(top,noticeText!!)
         laneRow=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;visibility=View.GONE}
         top.addView(laneRow,LinearLayout.LayoutParams(-1,dp(58)).apply{bottomMargin=dp(6)})
         junctionImage=ImageView(this).apply{visibility=View.GONE;scaleType=ImageView.ScaleType.FIT_CENTER;contentDescription="SDK 교차로 확대 이미지";setBackgroundColor(panel);themedViews.add{setBackgroundColor(panel)}}
@@ -1106,6 +1241,9 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         val audioRow=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL}
         voiceStatus=txt("SDK 음성 대기",12f,muted)
         put(bottom,voiceStatus!!);setupOnly.add(voiceStatus!!)
+        val routesButton=btn("경로"){routeOptionsDialog()}
+        audioRow.addView(routesButton,LinearLayout.LayoutParams(0,dp(48),1f).apply{marginEnd=dp(4)})
+        compactButtons.add(routesButton)
         diagnosticsButton=btn("진단"){showDiagnostics()}
         audioRow.addView(diagnosticsButton,LinearLayout.LayoutParams(0,dp(48),1f).apply{marginEnd=dp(4)})
         skinButton=btn("스킨 설정"){skinSettings()}
@@ -1171,7 +1309,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         }catch(e:Exception){failure("지도 바인딩 실패",e)}
         catch(e:LinkageError){failure("지도 엔진 로딩 실패",e)}
         view.postDelayed({
-            if(!ready&&!isFinishing&&!isDestroyed&&map===view&&status.text=="v0.6.0 · 카카오 지도 로딩 중"){
+            if(!ready&&!isFinishing&&!isDestroyed&&map===view&&status.text=="v0.7.0 · 카카오 지도 로딩 중"){
                 status.text="지도 연결 지연 · 앱을 다시 실행하세요"
             }
         },15000L)
@@ -1287,42 +1425,125 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
                 }.start()
             }.show()
     }
-    private fun plan(name:String,x:Int,y:Int){
-        if(!ready||busy)return
+    private fun routeOptionsDialog(){
+        if(guide!=null||busy){status.text="안내 종료 또는 경로 검색 완료 후 설정하세요";return}
+        val items=arrayOf("추천 · 시간 · 거리 경로 비교",
+            "기본 경로: "+priorityLabel(preferredPriority),
+            if(avoidOptions!=0)"유료도로 회피: 켜짐" else "유료도로 회피: 꺼짐",
+            if(trafficColors)"경로 교통색: 켜짐" else "경로 교통색: 꺼짐",
+            "전체 경로 보기")
+        AlertDialog.Builder(this).setTitle("길안내 설정").setItems(items){_,i->
+            when(i){
+                0->currentDestination?.let{plan(it.name,it.x,it.y,true)}?:Toast.makeText(this,"먼저 목적지를 검색하세요",Toast.LENGTH_SHORT).show()
+                1->AlertDialog.Builder(this).setTitle("기본 경로 유형")
+                    .setSingleChoiceItems(priorities.map{it.second}.toTypedArray(),priorities.indexOfFirst{it.first==preferredPriority}){d,j->
+                        navPrefs.edit().putString("priority",priorities[j].first.name).apply();d.dismiss()
+                        currentDestination?.let{plan(it.name,it.x,it.y)}
+                    }.setNegativeButton("취소",null).show()
+                2->{
+                    navPrefs.edit().putBoolean("avoid_toll",avoidOptions==0).apply()
+                    Toast.makeText(this,if(avoidOptions!=0)"유료도로 회피 요청" else "유료도로 회피 해제",Toast.LENGTH_SHORT).show()
+                    currentDestination?.let{plan(it.name,it.x,it.y)}
+                }
+                3->{navPrefs.edit().putBoolean("traffic_colors",!trafficColors).apply();applyMapSkin()}
+                4->displayedRoute?.let{showWholeRoute(it)}?:Toast.makeText(this,"먼저 경로를 검색하세요",Toast.LENGTH_SHORT).show()
+            }
+        }.setNegativeButton("닫기",null).show()
+    }
+    private fun showWholeRoute(route:KNRoute){
+        val view=map?:return
+        if(!ready||view.width<=dp(40)||view.height<=dp(40))return
+        followRequested=false;updateGuideButton()
+        sdkAction("전체 경로 지도 표시"){
+            val region=KNMapCoordinateRegion.initWithRoute(listOf(route))
+            val padding=dp(20).toFloat()
+            val rect=RectF(padding,padding,view.width-padding,view.height-padding)
+            view.moveCamera(KNMapCameraUpdate.fitTo(region,rect).tiltTo(0f).bearingTo(0f),false,false)
+        }
+    }
+    private fun activateRoute(destination:Destination,choice:RouteChoice){
+        plannedTrip=null
+        displayRoute(choice.route,true)
+        if(displayedRoute!==choice.route){
+            status.text="경로 표시 오류 · 다시 검색하세요";updateGuideButton();return
+        }
+        plannedTrip=choice.trip;destinationName=destination.name
+        selectedPriority=choice.priority;selectedAvoid=choice.avoid
+        directionText?.text=priorityLabel(choice.priority)+" · 선택 완료"
+        val cost=if(choice.route.totalCost>=0)" · 통행료 "+String.format(Locale.KOREA,"%,d원",choice.route.totalCost) else ""
+        journeyText?.text=tripSummary(destination.name,choice.route.totalDist,choice.route.totalTime)+cost
+        status.text="경로 미리보기 · 안내 시작 전"
+        updateGuideButton()
+        showWholeRoute(choice.route)
+    }
+    private fun plan(name:String,x:Int,y:Int,compare:Boolean=false){
+        if(!ready||busy||guide!=null||!foreground)return
         val f=usableFix()
         if(f==null){status.text="정확한 GPS 수신을 기다려 주세요";return}
-        clearRoute();clearSafety();plannedTrip=null;busy=true;updateGuideButton();directionText?.text="경로 검색 중";journeyText?.text="경로 미선택";status.text="카카오 추천 경로 탐색 중…"
-        val pos=KNSDK.convertWGS84ToKATEC(f.longitude,f.latitude)
-        val start=KNPOI("현재 위치",pos.x.roundToInt(),pos.y.roundToInt())
-        val goal=KNPOI(name,x,y)
-        try{
-            KNSDK.makeTripWithStart(start,goal,null){error,trip->
-                if(error!=null||trip==null){
-                    runOnUiThread{busy=false;directionText?.text="경로 요청 실패";status.text="경로 요청 실패";updateGuideButton()}
-                }else{
-                    trip.routeWithPriority(KNRoutePriority.KNRoutePriority_Recommand,0){routeError,routes->
-                        runOnUiThread{
-                            busy=false
-                            if(isFinishing||isDestroyed)return@runOnUiThread
-                            val route=routes?.firstOrNull()
-                            if(routeError!=null||route==null){
-                                status.text="경로를 찾지 못했습니다"
-                            }else{
-                                displayRoute(route,true)
-                                if(displayedRoute===route) {
-                                    plannedTrip=trip;destinationName=name
-                                    directionText?.text="경로 선택 완료"
-                                    journeyText?.text=if(route.totalDist>=0&&route.totalTime>=0)
-                                        tripSummary(name,route.totalDist.toInt(),route.totalTime.toInt()) else name+" · 거리/시간 대기"
-                                    status.text="경로 미리보기 · 안내 시작 전"
+        val destination=Destination(name,x,y)
+        currentDestination=destination
+        val avoid=avoidOptions
+        val requested=if(compare)listOf(preferredPriority,
+            KNRoutePriority.KNRoutePriority_Recommand,KNRoutePriority.KNRoutePriority_Time,
+            KNRoutePriority.KNRoutePriority_Distance).distinct() else listOf(preferredPriority)
+        val candidates=mutableListOf<RouteChoice>()
+        clearRoute();clearSafety();plannedTrip=null;busy=true;routeRequestRunning=true
+        val token=++routeRequestId
+        updateGuideButton();directionText?.text="경로 검색 중";journeyText?.text="경로 미선택"
+        fun valid()=routeRequestRunning&&token==routeRequestId&&foreground&&!isFinishing&&!isDestroyed
+        fun finish(){
+            if(!valid())return
+            routeRequestRunning=false;routeRequestId++;busy=false
+            if(candidates.isEmpty()){
+                directionText?.text="경로 선택 없음";status.text="경로 검색 실패 · 다시 시도하세요";updateGuideButton();return
+            }
+            val result=candidates.toList()
+            activateRoute(destination,result.first())
+            if(compare){
+                val labels=result.map{choice->
+                    val r=choice.route
+                    priorityLabel(choice.priority)+" · "+metres(r.totalDist)+" · 약 "+((r.totalTime.toLong()+59L)/60L)+"분"+
+                        (if(r.totalCost>=0)"\n통행료 "+String.format(Locale.KOREA,"%,d원",r.totalCost) else "\n통행료 확인 불가")
+                }.toTypedArray()
+                AlertDialog.Builder(this).setTitle("경로 비교 (${result.size}개)")
+                    .setSingleChoiceItems(labels,0){dialog,index->
+                        if(foreground&&guide==null&&!busy&&currentDestination==destination)activateRoute(destination,result[index])
+                        dialog.dismiss()
+                    }.setNegativeButton("닫기",null).show()
+            }
+        }
+        handler.postDelayed({if(valid())finish()},if(compare)60000L else 25000L)
+        val position=try{KNSDK.convertWGS84ToKATEC(f.longitude,f.latitude)}catch(e:Exception){finish();return}catch(e:LinkageError){finish();return}
+        fun query(index:Int){
+            if(!valid())return
+            if(index>=requested.size){finish();return}
+            val priority=requested[index]
+            status.text=priorityLabel(priority)+" 탐색 중 ("+(index+1)+"/"+requested.size+")"
+            try{
+                // Separate trips make the preview and subsequent startWithTrip use the same selected priority.
+                val start=KNPOI("현재 위치",position.x.roundToInt(),position.y.roundToInt())
+                val goal=KNPOI(destination.name,destination.x,destination.y)
+                KNSDK.makeTripWithStart(start,goal,null){error,trip->
+                    runOnUiThread{
+                        if(!valid())return@runOnUiThread
+                        if(error!=null||trip==null){query(index+1);return@runOnUiThread}
+                        try{
+                            trip.routeWithPriority(priority,avoid){routeError,routes->
+                                runOnUiThread{
+                                    if(valid()){
+                                        val route=routes?.firstOrNull()
+                                        if(routeError==null&&route!=null&&route.totalDist>=0&&route.totalTime>=0)
+                                            candidates.add(RouteChoice(trip,route,priority,avoid))
+                                        query(index+1)
+                                    }
                                 }
                             }
-                            updateGuideButton()
-                        }
+                        }catch(e:Exception){query(index+1)}catch(e:LinkageError){query(index+1)}
                     }
                 }
-            }
-        }catch(e:Exception){busy=false;status.text="경로 요청 실패";updateGuideButton()}catch(e:LinkageError){busy=false;failure("경로 요청 오류",e);updateGuideButton()}
+            }catch(e:Exception){query(index+1)}catch(e:LinkageError){query(index+1)}
+        }
+        query(0)
     }
     override fun onStart(){
         super.onStart();foreground=true
@@ -1343,6 +1564,11 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
     }
     override fun onStop(){
         foreground=false
+        if(routeRequestRunning){
+            routeRequestRunning=false;routeRequestId++;busy=false
+            if(::status.isInitialized)status.text="경로 탐색 중단 · 다시 검색하세요"
+            updateGuideButton()
+        }
         handler.removeCallbacks(tick)
         tts?.stop();ttsTesting=false
         if(guide!=null)stopGuide("화면 이탈로 안내 종료 · 경로 다시 검색")
