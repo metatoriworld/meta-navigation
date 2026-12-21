@@ -28,15 +28,20 @@ jobs:
           if [ ! -f "$SDK/platforms/android-35/android.jar" ] || [ ! -d "$SDK/build-tools/35.0.0" ]; then
             "$SDK/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK" "platforms;android-35" "build-tools;35.0.0"
           fi
+      - name: Guidance regression checks
+        run: |
+          mkdir -p build/guidance-tests
+          javac -d build/guidance-tests app/src/main/java/com/metatoriworld/metanavigation/GuidanceHealth.java tests/GuidanceHealthTest.java
+          java -cp build/guidance-tests com.metatoriworld.metanavigation.GuidanceHealthTest
       - name: Build and lint
         run: gradle --no-daemon :app:assembleDebug :app:lintDebug
       - name: Name APK
         run: |
           mkdir -p export
-          cp app/build/outputs/apk/debug/app-debug.apk export/META-NAV-v0.7.2.apk
+          cp app/build/outputs/apk/debug/app-debug.apk export/META-NAV-v0.8.0.apk
       - name: Export APK
         uses: actions/upload-artifact@v4
         with:
-          name: meta-navigation-v0.7.2
-          path: export/META-NAV-v0.7.2.apk
+          name: meta-navigation-v0.8.0
+          path: export/META-NAV-v0.8.0.apk
           if-no-files-found: error
