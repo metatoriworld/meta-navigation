@@ -23,6 +23,8 @@ android {
 configurations { kakaoSdk }
 dependencies {
     implementation 'androidx.appcompat:appcompat:1.7.0'
+    // Align the SDK's legacy transitive Material drawables with current AndroidX.
+    implementation 'com.google.android.material:material:1.12.0'
     implementation 'com.kakaomobility.knsdk:knsdk:1.12.8-hotfix06'
     kakaoSdk 'com.kakaomobility.knsdk:knsdk:1.12.8-hotfix06'
 }

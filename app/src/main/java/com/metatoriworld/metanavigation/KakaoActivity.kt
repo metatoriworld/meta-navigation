@@ -136,20 +136,22 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         vehicleBitmap=if(iconFile.isFile)BitmapFactory.decodeFile(iconFile.absolutePath) else null
         vehicleIconDirty=true
     }
-    private fun applyVehicleIcon(){
-        if(!ready||!vehicleIconDirty)return
-        val location=map?.userLocation?:return
-        try{
+    private fun applyVehicleIcon():Boolean{
+        if(!ready)return false
+        if(!vehicleIconDirty)return true
+        val location=map?.userLocation?:return false
+        return try{
             location.icon=vehicleBitmap
             vehicleIconDirty=false
-        }catch(e:Exception){failure("차량 아이콘 적용 실패",e)}
-        catch(e:LinkageError){failure("차량 아이콘 적용 실패",e)}
+            true
+        }catch(e:Exception){failure("차량 아이콘 적용 실패",e);false}
+        catch(e:LinkageError){failure("차량 아이콘 적용 실패",e);false}
     }
     private fun mapTheme()=if(selectedSkin.night)KNMapTheme.driveNight() else KNMapTheme.driveDay()
-    private fun applyMapSkin(){
-        val view=map?:return
-        if(!ready)return
-        try{
+    private fun applyMapSkin():Boolean{
+        val view=map?:return false
+        if(!ready)return false
+        return try{
             view.mapTheme=mapTheme()
             val theme=if(selectedSkin.night)KNMapRouteTheme.driveNight() else KNMapRouteTheme.driveDay()
             // A fixed route color is a skin, not an indicator of traffic congestion.
@@ -163,10 +165,11 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
             properties.isVisibleFullRoute=false
             view.routeProperties=properties
             vehicleIconDirty=true;applyVehicleIcon()
-        }catch(e:Exception){failure("지도 스킨 적용 실패",e)}
-        catch(e:LinkageError){failure("지도 스킨 적용 실패",e)}
+            true
+        }catch(e:Exception){failure("지도 스킨 적용 실패",e);false}
+        catch(e:LinkageError){failure("지도 스킨 적용 실패",e);false}
     }
-    private fun refreshSkin(){
+    private fun refreshSkin():Boolean{
         selectedSkin=currentSkin()
         if(::root.isInitialized){
             root.setBackgroundColor(bg)
@@ -176,7 +179,9 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         }
         laneSignature=""
         updateSkinButton()
-        applyMapSkin()
+        val applied=applyMapSkin()
+        if(!applied&&ready)Toast.makeText(this,"화면 테마 변경 · 지도 스킨 적용 실패. 화면 상태를 확인하세요.",Toast.LENGTH_LONG).show()
+        return applied
     }
     @Suppress("DEPRECATION")
     private fun updateSystemBars(){
@@ -196,8 +201,9 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
                     val selected=values.indexOfFirst{it.id==selectedSkin.id}.coerceAtLeast(0)
                     AlertDialog.Builder(this).setTitle("스킨 선택").setSingleChoiceItems(values.map{it.name}.toTypedArray(),selected){dialog,i->
                         skinPrefs.edit().putString("skin",values[i].id).remove("route_color").apply()
-                        refreshSkin();dialog.dismiss()
-                        Toast.makeText(this,"스킨 적용",Toast.LENGTH_SHORT).show()
+                        val applied=refreshSkin();dialog.dismiss()
+                        if(applied)Toast.makeText(this,"화면·지도 스킨 적용",Toast.LENGTH_SHORT).show()
+                        else if(!ready)Toast.makeText(this,"지도 준비 후 스킨 적용",Toast.LENGTH_SHORT).show()
                     }.setNegativeButton("취소",null).show()
                 }
                 1->routeColorDialog()
@@ -244,7 +250,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
                 val color=Color.parseColor(hex)
                 // Reject very low-contrast route colors for the current map background.
                 val mapBackground=if(selectedSkin.night)Color.rgb(26,32,40) else Color.rgb(237,237,237)
-                if(androidx.core.graphics.ColorUtils.calculateContrast(color,mapBackground)<2.0){
+                if(androidx.core.graphics.ColorUtils.calculateContrast(color,mapBackground)<3.0){
                     field.error="지도에서 잘 보이는 색상을 선택하세요";return@setOnClickListener
                 }
                 skinPrefs.edit().putInt("route_color",color).apply()
@@ -272,8 +278,9 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
             if(!temp.renameTo(iconFile))error("save failed")
             if(resized!==source)resized.recycle()
             source.recycle()
-            loadVehicleIcon();applyVehicleIcon()
-            Toast.makeText(this,"차량 아이콘 저장 및 적용",Toast.LENGTH_SHORT).show()
+            loadVehicleIcon()
+            val applied=applyVehicleIcon()
+            Toast.makeText(this,if(applied)"차량 아이콘 적용" else "차량 PNG 저장 · 위치 아이콘 준비 후 적용",Toast.LENGTH_LONG).show()
         }catch(_:Exception){Toast.makeText(this,"PNG 불러오기 실패",Toast.LENGTH_SHORT).show()}
     }
     private var displayedRoute: KNRoute? = null
