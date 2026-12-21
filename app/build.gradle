@@ -9,8 +9,8 @@ android {
         applicationId 'com.metatoriworld.metanavigation'
         minSdk 26
         targetSdk 34
-        versionCode 7
-        versionName '0.3.1'
+        versionCode 8
+        versionName '0.4.0'
         ndk { abiFilters 'arm64-v8a', 'armeabi-v7a' }
     }
     compileOptions {
@@ -22,8 +22,9 @@ android {
 // The live-map SDK is included; authentication uses only the key provided in the device app.
 configurations { kakaoSdk }
 dependencies {
-    implementation 'com.kakaomobility.knsdk:knsdk:1.12.8-hotfix06'
-    kakaoSdk 'com.kakaomobility.knsdk:knsdk:1.12.8-hotfix06'
+    implementation 'androidx.appcompat:appcompat:1.7.0'
+    implementation 'com.kakaomobility.knsdk:knsdk_ui:1.12.8-hotfix06'
+    kakaoSdk 'com.kakaomobility.knsdk:knsdk_ui:1.12.8-hotfix06'
 }
 tasks.register('verifyKakaoSdk') {
     doLast { configurations.kakaoSdk.resolve().each { println it.name } }

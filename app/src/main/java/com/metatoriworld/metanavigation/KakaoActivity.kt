@@ -3,6 +3,11 @@ package com.metatoriworld.metanavigation
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import androidx.appcompat.app.AppCompatActivity
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import java.io.File
 import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -64,7 +69,7 @@ import java.util.UUID
 import kotlin.math.roundToInt
 
 /** Experimental SDK guidance; no fabricated guidance values. */
-class KakaoActivity : Activity(), LocationListener, KNGuidance_GuideStateDelegate,
+class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideStateDelegate,
     KNGuidance_LocationGuideDelegate, KNGuidance_RouteGuideDelegate,
     KNGuidance_SafetyGuideDelegate, KNGuidance_VoiceGuideDelegate {
     companion object {
@@ -104,6 +109,85 @@ class KakaoActivity : Activity(), LocationListener, KNGuidance_GuideStateDelegat
     private var voiceButton: Button? = null
     private var centerMarker: View? = null
     private var latestGps: Location? = null
+    private var officialSession: OfficialGuideSession? = null
+    private var skinButton: Button? = null
+    private val skinPrefs by lazy { getSharedPreferences("meta_skin",MODE_PRIVATE) }
+    private val iconFile by lazy { File(filesDir,"vehicle_skin.png") }
+    private fun currentSkin():MetaSkin = MetaSkin.ALL.firstOrNull{it.id==skinPrefs.getString("skin","mint_day")}?:MetaSkin.ALL.first()
+    private fun updateSkinButton(){skinButton?.text="스킨 · "+currentSkin().name}
+    private fun skinSettings(){
+        if(guide!=null||officialSession!=null){Toast.makeText(this,"안내 종료 후 스킨 설정",Toast.LENGTH_SHORT).show();return}
+        val options=arrayOf("스킨 선택: "+currentSkin().name,"내 차량 PNG 적용","기본 차량 아이콘 복원")
+        AlertDialog.Builder(this).setTitle("META NAV 스킨").setItems(options){_,index->
+            when(index){
+                0->{
+                    val values=MetaSkin.ALL
+                    AlertDialog.Builder(this).setTitle("스킨 선택").setSingleChoiceItems(values.map{it.name}.toTypedArray(),values.indexOf(currentSkin())){dialog,i->
+                        skinPrefs.edit().putString("skin",values[i].id).apply()
+                        updateSkinButton();dialog.dismiss()
+                        Toast.makeText(this,"다음 안내 시작 시 적용",Toast.LENGTH_SHORT).show()
+                    }.setNegativeButton("취소",null).show()
+                }
+                1->{
+                    val intent=Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE);type="image/png" }
+                    try{startActivityForResult(intent,410)}catch(_:Exception){Toast.makeText(this,"이미지 선택기를 열 수 없습니다",Toast.LENGTH_SHORT).show()}
+                }
+                2->{iconFile.delete();Toast.makeText(this,"기본 차량 아이콘 복원",Toast.LENGTH_SHORT).show()}
+            }
+        }.setNegativeButton("닫기",null).show()
+    }
+    @Deprecated("Deprecated in Android")
+    override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?){
+        super.onActivityResult(requestCode,resultCode,data)
+        if(requestCode!=410||resultCode!=Activity.RESULT_OK)return
+        val uri=data?.data?:return
+        try{
+            val bounds=BitmapFactory.Options().apply{inJustDecodeBounds=true}
+            contentResolver.openInputStream(uri)?.use{BitmapFactory.decodeStream(it,null,bounds)}
+            if(bounds.outWidth<=0||bounds.outHeight<=0||bounds.outMimeType!="image/png")error("PNG required")
+            var sample=1
+            while(maxOf(bounds.outWidth,bounds.outHeight)/sample>512)sample*=2
+            val source=contentResolver.openInputStream(uri)?.use{BitmapFactory.decodeStream(it,null,BitmapFactory.Options().apply{inSampleSize=sample})}?:error("decode failed")
+            val scale=(112f/maxOf(source.width,source.height)).coerceAtMost(1f)
+            val resized=Bitmap.createScaledBitmap(source,(source.width*scale).roundToInt().coerceAtLeast(1),(source.height*scale).roundToInt().coerceAtLeast(1),true)
+            val temp=File(filesDir,"vehicle_skin.tmp")
+            temp.outputStream().use{if(!resized.compress(Bitmap.CompressFormat.PNG,100,it))error("write failed")}
+            if(!temp.renameTo(iconFile))error("save failed")
+            if(resized!==source)resized.recycle()
+            source.recycle()
+            Toast.makeText(this,"차량 아이콘 저장 · 다음 안내에서 적용",Toast.LENGTH_SHORT).show()
+        }catch(_:Exception){Toast.makeText(this,"PNG 불러오기 실패",Toast.LENGTH_SHORT).show()}
+    }
+    private fun startOfficialGuide(){
+        val trip=plannedTrip?:return
+        if(!foreground||officialSession!=null||guide!=null||usableFix()==null)return
+        tts?.stop();ttsTesting=false
+        phase("공식 SDK 주행 화면 생성")
+        val skin=currentSkin()
+        val session=try{
+            OfficialGuideSession(this,skin,if(iconFile.isFile) BitmapFactory.decodeFile(iconFile.absolutePath) else null,voice,
+                onExit={message->endOfficialGuide(message)},
+                onFailure={message->handler.post{endOfficialGuide(message)}},
+                onPhase={label->phase(label)})
+        }catch(e:Exception){failure("공식 주행 화면 생성 실패",e);return}
+        catch(e:LinkageError){failure("공식 주행 화면 로딩 실패",e);return}
+        officialSession=session
+        // The official guidance view owns the GPS/map/presentation while it is visible.
+        handler.removeCallbacks(tick);manager.removeUpdates(this)
+        setContentView(session.container)
+        session.start(trip)
+    }
+    private fun endOfficialGuide(message:String,restore:Boolean=true){
+        val session=officialSession?:return
+        officialSession=null
+        session.close()
+        plannedTrip=null;displayedRoute=null
+        if(restore&&foreground&&!isFinishing&&!isDestroyed){
+            map=null;ready=false
+            showMap()
+            Toast.makeText(this,message,Toast.LENGTH_LONG).show()
+        }
+    }
     private var displayedRoute: KNRoute? = null
     private var safetyText: TextView? = null
     private var voiceStatus: TextView? = null
@@ -158,7 +242,7 @@ class KakaoActivity : Activity(), LocationListener, KNGuidance_GuideStateDelegat
     }
     private fun clearSafety() {
         safetyData=emptyList()
-        safetyText?.text="단속 제한속도 —"
+        safetyText?.visibility=View.GONE
         safetyText?.setTextColor(fg)
     }
     private fun refreshSafety(loc: KNLocation) {
@@ -169,8 +253,9 @@ class KakaoActivity : Activity(), LocationListener, KNGuidance_GuideStateDelegat
             .filter { it.second in 0..1000 }.sortedBy { it.second }
         val item=candidates.firstOrNull()
         if(item==null) {
-            safetyText?.text="단속 제한속도 —";safetyText?.setTextColor(fg);return
+            safetyText?.visibility=View.GONE;safetyText?.setTextColor(fg);return
         }
+        safetyText?.visibility=View.VISIBLE
         val(camera,dist)=item
         val type=if(camera is KNSafety_Section) "구간 단속" else "앞 단속"
         safetyText?.text=if(camera.isVariableSpeedLimit) "$type · 가변 제한 · "+metres(dist)
@@ -216,7 +301,7 @@ class KakaoActivity : Activity(), LocationListener, KNGuidance_GuideStateDelegat
             refreshTelemetry()
             refreshVoiceStatus()
             if (guide != null && !guideFresh()) {
-                safetyText?.text="단속 제한속도 —";safetyText?.setTextColor(fg)
+                safetyText?.visibility=View.GONE;safetyText?.setTextColor(fg)
             }
             if (guide != null && !rerouting && !guideFresh()) {
                 directionText?.text = "GPS 안내 신호 대기"
@@ -262,7 +347,8 @@ class KakaoActivity : Activity(), LocationListener, KNGuidance_GuideStateDelegat
         if (usableFix()==null) { status.text="정확한 위치 수신을 기다려 주세요"; return }
         AlertDialog.Builder(this).setTitle("시험 안내 시작")
             .setMessage("아직 실차 안전 검증이 끝나지 않았습니다. 정차한 상태에서 테스트하고 실제 운전은 검증된 내비게이션을 이용하세요.")
-            .setNegativeButton("취소",null).setPositiveButton("정차 테스트"){_,_-> startGuide()}.show()
+            .setNegativeButton("취소",null).setNeutralButton("기존 시험 화면"){_,_->startGuide()}
+            .setPositiveButton("공식 안내 시작"){_,_-> startOfficialGuide()}.show()
     }
     private fun startGuide() {
         val trip=plannedTrip ?: return
@@ -424,7 +510,7 @@ class KakaoActivity : Activity(), LocationListener, KNGuidance_GuideStateDelegat
         window.statusBarColor=bg;window.navigationBarColor=bg
         val h=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL }
         h.addView(btn("‹ 뒤로"){closeMap()},LinearLayout.LayoutParams(dp(86),dp(48)))
-        h.addView(txt("META NAV · v0.3.1",20f,fg,true),LinearLayout.LayoutParams(0,-2,1f))
+        h.addView(txt("META NAV · v0.4.0",20f,fg,true),LinearLayout.LayoutParams(0,-2,1f))
         add(h)
         status=txt("",14f,mint,true).apply{background=background(panel)}
         add(status)
@@ -504,7 +590,7 @@ class KakaoActivity : Activity(), LocationListener, KNGuidance_GuideStateDelegat
                 prefs.edit().putString("installation_id",it).apply()
             }
             phase("SDK 인증 요청")
-            KNSDK.initializeWithAppKey(value,"0.3.1",userId){error->
+            KNSDK.initializeWithAppKey(value,"0.4.0",userId){error->
                 runOnUiThread{
                     busy=false
                     if(isFinishing||isDestroyed)return@runOnUiThread
@@ -540,6 +626,7 @@ class KakaoActivity : Activity(), LocationListener, KNGuidance_GuideStateDelegat
         add(btn("뒤로"){closeMap()})
     }
     private fun closeMap(){
+        if(officialSession!=null)endOfficialGuide("안내 종료",false)
         if(guide!=null)stopGuide("시험 안내 종료")
         KakaoDiagnostics.clear(this)
         finish()
@@ -549,7 +636,7 @@ class KakaoActivity : Activity(), LocationListener, KNGuidance_GuideStateDelegat
     private fun showMap(){
         layout()
         ready=false;busy=false;followRequested=true
-        status.text="v0.3.1 · 카카오 지도 로딩 중"
+        status.text="v0.4.0 · 카카오 지도 로딩 중"
         directionText=txt("목적지를 검색하세요",20f,fg,true).apply{background=background(panel)}
         add(directionText!!)
         val frame=FrameLayout(this)
@@ -580,7 +667,10 @@ class KakaoActivity : Activity(), LocationListener, KNGuidance_GuideStateDelegat
         val audioRow=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL}
         voiceStatus=txt("SDK 음성 대기",12f,muted)
         audioRow.addView(voiceStatus,LinearLayout.LayoutParams(0,-2,1f))
-        audioRow.addView(btn("음성 테스트"){testDeviceVoice()},LinearLayout.LayoutParams(dp(104),dp(48)))
+        audioRow.addView(btn("음성 테스트"){testDeviceVoice()},LinearLayout.LayoutParams(dp(100),dp(48)))
+        skinButton=btn("스킨 설정"){skinSettings()}
+        audioRow.addView(skinButton,LinearLayout.LayoutParams(dp(128),dp(48)).apply{marginStart=dp(4)})
+        updateSkinButton()
         add(audioRow)
         add(txt("시험용 · 단속 지점 정보만 표시 · 표지판 우선 · 정차 테스트",12f,muted))
         updateGuideButton()
@@ -595,7 +685,8 @@ class KakaoActivity : Activity(), LocationListener, KNGuidance_GuideStateDelegat
             centerMarker=center
             speedText=txt("— km/h",23f,fg,true).apply{background=background(bg)}
             frame.addView(speedText,FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM or Gravity.START).apply{leftMargin=dp(10);bottomMargin=dp(10)})
-            safetyText=txt("단속 제한속도 —",15f,fg,true).apply{
+            safetyText=txt("",15f,fg,true).apply{
+                visibility=View.GONE
                 background=GradientDrawable().apply{setColor(bg);cornerRadius=dp(10).toFloat();setStroke(dp(2),Color.rgb(225,89,86))}
             }
             frame.addView(safetyText,FrameLayout.LayoutParams(-2,-2,Gravity.TOP or Gravity.END).apply{rightMargin=dp(10);topMargin=dp(10)})
@@ -635,7 +726,7 @@ class KakaoActivity : Activity(), LocationListener, KNGuidance_GuideStateDelegat
         }catch(e:Exception){failure("지도 바인딩 실패",e)}
         catch(e:LinkageError){failure("지도 엔진 로딩 실패",e)}
         view.postDelayed({
-            if(!ready&&!isFinishing&&!isDestroyed&&map===view&&status.text=="v0.3.1 · 카카오 지도 로딩 중"){
+            if(!ready&&!isFinishing&&!isDestroyed&&map===view&&status.text=="v0.4.0 · 카카오 지도 로딩 중"){
                 status.text="지도 연결 지연 · 앱을 다시 실행하세요"
             }
         },15000L)
@@ -808,6 +899,7 @@ class KakaoActivity : Activity(), LocationListener, KNGuidance_GuideStateDelegat
         foreground=false
         handler.removeCallbacks(tick)
         tts?.stop();ttsTesting=false
+        if(officialSession!=null){endOfficialGuide("화면 이탈로 안내 종료",false);finish()}
         if(guide!=null)stopGuide("화면 이탈로 안내 종료 · 경로 다시 검색")
         manager.removeUpdates(this);fix=null;latestGps=null
         gpsStatus?.text="GPS: 일시 중지"
@@ -816,6 +908,7 @@ class KakaoActivity : Activity(), LocationListener, KNGuidance_GuideStateDelegat
         super.onStop()
     }
     override fun onDestroy(){
+        if(officialSession!=null)endOfficialGuide("안내 종료",false)
         tts?.shutdown();tts=null;ttsReady=false;ttsTesting=false
         handler.removeCallbacksAndMessages(null)
         super.onDestroy()
