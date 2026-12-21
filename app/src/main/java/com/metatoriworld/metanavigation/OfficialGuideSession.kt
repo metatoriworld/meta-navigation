@@ -73,7 +73,9 @@ class OfficialGuideSession(
     private fun fail(label:String,error:Throwable) {
         if(closed||failed)return
         failed=true
-        val message="$label · ${error.javaClass.simpleName}"
+        val missing=generateSequence(error){it.cause}.take(8).filterIsInstance<NoClassDefFoundError>().firstOrNull()
+        val className=missing?.message?.let{Regex("[A-Za-z0-9_/]+(?:/[A-Za-z0-9_]+)+").find(it)?.value}
+        val message="$label · ${error.javaClass.simpleName}"+(className?.let{" · "+it}?:"")
         onPhase(message);onFailure(message)
     }
     private inline fun forward(label:String,block:()->Unit){

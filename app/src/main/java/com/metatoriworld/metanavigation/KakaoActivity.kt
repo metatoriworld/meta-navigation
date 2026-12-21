@@ -160,23 +160,42 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         }catch(_:Exception){Toast.makeText(this,"PNG 불러오기 실패",Toast.LENGTH_SHORT).show()}
     }
     private fun startOfficialGuide(){
-        val trip=plannedTrip?:return
-        if(!foreground||officialSession!=null||guide!=null||usableFix()==null)return
+        val trip=plannedTrip
+        if(trip==null||!foreground||officialSession!=null||guide!=null||usableFix()==null){
+            status.text="공식 안내 시작 대기 · 경로와 정확한 GPS를 확인하세요"
+            Toast.makeText(this,status.text,Toast.LENGTH_LONG).show()
+            return
+        }
+        status.text="공식 SDK 주행 화면 생성 중"
         tts?.stop();ttsTesting=false
         phase("공식 SDK 주행 화면 생성")
         val skin=currentSkin()
         val session=try{
             OfficialGuideSession(this,skin,if(iconFile.isFile) BitmapFactory.decodeFile(iconFile.absolutePath) else null,voice,
                 onExit={message->endOfficialGuide(message)},
-                onFailure={message->handler.post{endOfficialGuide(message)}},
+                onFailure={message->handler.post{
+                    endOfficialGuide(message)
+                    if(!isFinishing&&!isDestroyed){
+                        status.text=message
+                        AlertDialog.Builder(this).setTitle("공식 안내 연결 실패").setMessage(message+"\n정차 상태에서 다시 시도해 주세요.").setPositiveButton("확인",null).show()
+                    }
+                }},
                 onPhase={label->phase(label)})
-        }catch(e:Exception){failure("공식 주행 화면 생성 실패",e);return}
-        catch(e:LinkageError){failure("공식 주행 화면 로딩 실패",e);return}
+        }catch(e:Exception){officialStartFailed("공식 주행 화면 생성 실패",e);return}
+        catch(e:LinkageError){officialStartFailed("공식 주행 화면 로딩 실패",e);return}
         officialSession=session
         // The official guidance view owns the GPS/map/presentation while it is visible.
         handler.removeCallbacks(tick);manager.removeUpdates(this)
         setContentView(session.container)
         session.start(trip)
+    }
+    private fun officialStartFailed(label:String,error:Throwable){
+        failure(label,error)
+        val missing=generateSequence(error){it.cause}.take(8).filterIsInstance<NoClassDefFoundError>().firstOrNull()
+        val className=missing?.message?.let{Regex("[A-Za-z0-9_/]+(?:/[A-Za-z0-9_]+)+").find(it)?.value}
+        val detail=status.text.toString()+(className?.let{"\n누락 클래스: "+it}?:"")
+        status.text=detail
+        AlertDialog.Builder(this).setTitle("공식 안내 연결 실패").setMessage(detail).setPositiveButton("확인",null).show()
     }
     private fun endOfficialGuide(message:String,restore:Boolean=true){
         val session=officialSession?:return
@@ -320,7 +339,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
     }
     private fun updateGuideButton() {
         guideButton?.isEnabled = guide != null || (plannedTrip != null && !busy && ready)
-        guideButton?.text = if (guide != null) "안내 종료" else "시험 안내 시작"
+        guideButton?.text = if (guide != null) "안내 종료" else "공식 안내 시작"
         voiceButton?.text = if (voice) "음성 켜짐" else "음성 꺼짐"
         refreshVoiceStatus()
         centerMarker?.visibility = if (followRequested) View.GONE else View.VISIBLE
@@ -344,9 +363,9 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
     private fun metres(m:Int):String=if(m<1000) "$m m" else String.format(Locale.KOREA,"%.1f km",m/1000f)
     private fun requestGuide() {
         if (guide != null) { stopGuide("시험 안내 종료"); return }
-        if (plannedTrip==null || busy || !ready) return
+        if (plannedTrip==null || busy || !ready) { status.text="경로 검색과 지도 로딩을 먼저 완료하세요"; return }
         if (usableFix()==null) { status.text="정확한 위치 수신을 기다려 주세요"; return }
-        AlertDialog.Builder(this).setTitle("시험 안내 시작")
+        AlertDialog.Builder(this).setTitle("공식 안내 시작")
             .setMessage("아직 실차 안전 검증이 끝나지 않았습니다. 정차한 상태에서 테스트하고 실제 운전은 검증된 내비게이션을 이용하세요.")
             .setNegativeButton("취소",null).setNeutralButton("기존 시험 화면"){_,_->startGuide()}
             .setPositiveButton("공식 안내 시작"){_,_-> startOfficialGuide()}.show()
@@ -511,7 +530,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         window.statusBarColor=bg;window.navigationBarColor=bg
         val h=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL }
         h.addView(btn("‹ 뒤로"){closeMap()},LinearLayout.LayoutParams(dp(86),dp(48)))
-        h.addView(txt("META NAV · v0.4.0",20f,fg,true),LinearLayout.LayoutParams(0,-2,1f))
+        h.addView(txt("META NAV · v0.4.1",20f,fg,true),LinearLayout.LayoutParams(0,-2,1f))
         add(h)
         status=txt("",14f,mint,true).apply{background=background(panel)}
         add(status)
@@ -640,7 +659,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
     private fun showMap(){
         layout()
         ready=false;busy=false;followRequested=true
-        status.text="v0.4.0 · 카카오 지도 로딩 중"
+        status.text="v0.4.1 · 카카오 지도 로딩 중"
         directionText=txt("목적지를 검색하세요",20f,fg,true).apply{background=background(panel)}
         add(directionText!!)
         val frame=FrameLayout(this)
@@ -663,7 +682,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         journeyText=txt("경로 미선택",14f,fg,true)
         add(journeyText!!)
         val guideControls=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL}
-        guideButton=btn("시험 안내 시작",true){requestGuide()}
+        guideButton=btn("공식 안내 시작",true){requestGuide()}
         voiceButton=btn("음성 켜짐"){voice=!voice;sdkAction("음성 설정"){guide?.useDirSound=voice};updateGuideButton()}
         guideControls.addView(guideButton,LinearLayout.LayoutParams(0,dp(52),1.6f).apply{marginEnd=dp(4)})
         guideControls.addView(voiceButton,LinearLayout.LayoutParams(0,dp(52),1f))
@@ -730,7 +749,7 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         }catch(e:Exception){failure("지도 바인딩 실패",e)}
         catch(e:LinkageError){failure("지도 엔진 로딩 실패",e)}
         view.postDelayed({
-            if(!ready&&!isFinishing&&!isDestroyed&&map===view&&status.text=="v0.4.0 · 카카오 지도 로딩 중"){
+            if(!ready&&!isFinishing&&!isDestroyed&&map===view&&status.text=="v0.4.1 · 카카오 지도 로딩 중"){
                 status.text="지도 연결 지연 · 앱을 다시 실행하세요"
             }
         },15000L)
