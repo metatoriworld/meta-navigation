@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import androidx.appcompat.app.AppCompatActivity
+import androidx.activity.OnBackPressedCallback
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -517,6 +518,11 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
     }
     override fun onCreate(savedInstanceState:Bundle?){
         super.onCreate(savedInstanceState)
+        onBackPressedDispatcher.addCallback(this,object:OnBackPressedCallback(true){
+            override fun handleOnBackPressed(){
+                if(officialSession!=null)endOfficialGuide("안내 종료") else closeMap()
+            }
+        })
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         volumeControlStream=AudioManager.STREAM_MUSIC
         manager=getSystemService(LOCATION_SERVICE) as LocationManager
@@ -631,8 +637,6 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
         KakaoDiagnostics.clear(this)
         finish()
     }
-    @Deprecated("Deprecated in Java")
-    override fun onBackPressed(){closeMap()}
     private fun showMap(){
         layout()
         ready=false;busy=false;followRequested=true
