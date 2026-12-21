@@ -63,7 +63,8 @@ class KakaoActivity : Activity(), LocationListener {
     private var followRequested = true
     private fun phase(label:String){KakaoDiagnostics.record(this,label)}
     private fun failure(label:String,e:Throwable){
-        val detail="$label · ${e.javaClass.simpleName}"
+        val missing=if(e is NoClassDefFoundError) Regex("L[A-Za-z0-9_/$]+;").find(e.message.orEmpty())?.value?.removeSuffix(";")?.substringAfterLast('/') else null
+        val detail="$label · ${e.javaClass.simpleName}"+(missing?.let{" · $it"}?:"")
         phase(detail)
         if(::status.isInitialized)status.text=detail
     }
@@ -92,7 +93,7 @@ class KakaoActivity : Activity(), LocationListener {
         window.statusBarColor=bg;window.navigationBarColor=bg
         val h=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL }
         h.addView(btn("‹ 뒤로"){closeMap()},LinearLayout.LayoutParams(dp(86),dp(48)))
-        h.addView(txt("META NAV · v0.2.2",20f,fg,true),LinearLayout.LayoutParams(0,-2,1f))
+        h.addView(txt("META NAV · v0.2.3",20f,fg,true),LinearLayout.LayoutParams(0,-2,1f))
         add(h)
         status=txt("",14f,mint,true).apply{background=background(panel)}
         add(status)
@@ -171,7 +172,7 @@ class KakaoActivity : Activity(), LocationListener {
                 prefs.edit().putString("installation_id",it).apply()
             }
             phase("SDK 인증 요청")
-            KNSDK.initializeWithAppKey(value,"0.2.2",userId){error->
+            KNSDK.initializeWithAppKey(value,"0.2.3",userId){error->
                 runOnUiThread{
                     busy=false
                     if(isFinishing||isDestroyed)return@runOnUiThread
@@ -215,7 +216,7 @@ class KakaoActivity : Activity(), LocationListener {
     private fun showMap(){
         layout()
         ready=false;busy=false;followRequested=true
-        status.text="v0.2.2 · 카카오 지도 로딩 중"
+        status.text="v0.2.3 · 카카오 지도 로딩 중"
         val frame=FrameLayout(this)
         root.addView(frame,LinearLayout.LayoutParams(-1,0,1f).apply{bottomMargin=dp(8)})
         val controls=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL}
@@ -277,7 +278,7 @@ class KakaoActivity : Activity(), LocationListener {
         }catch(e:Exception){failure("지도 바인딩 실패",e)}
         catch(e:LinkageError){failure("지도 엔진 로딩 실패",e)}
         view.postDelayed({
-            if(!ready&&!isFinishing&&!isDestroyed&&map===view&&status.text=="v0.2.2 · 카카오 지도 로딩 중"){
+            if(!ready&&!isFinishing&&!isDestroyed&&map===view&&status.text=="v0.2.3 · 카카오 지도 로딩 중"){
                 status.text="지도 연결 지연 · 앱을 다시 실행하세요"
             }
         },15000L)
@@ -288,7 +289,8 @@ class KakaoActivity : Activity(), LocationListener {
             phase("지도 카메라 이동 요청")
             val camera=KNMapCameraUpdate.targetTo(point).zoomTo(1f).tiltTo(0f)
             // Do not synchronize with the SDK's own user location before its fix is ready.
-            view.moveCamera(camera,false)
+            // Explicit third parameter avoids the SDK's absent Kotlin default-argument bridge.
+            view.moveCamera(camera,false,false)
             phase("지도 카메라 명령 전달 완료")
             true
         }catch(e:Exception){

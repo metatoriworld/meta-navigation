@@ -128,7 +128,7 @@ class MainActivity : Activity(), LocationListener {
         setContentView(root)
 
         val header=row()
-        header.addView(label("META NAV 0.2.2",22f,fg,true),LinearLayout.LayoutParams(0,d(44),1f))
+        header.addView(label("META NAV 0.2.3",22f,fg,true),LinearLayout.LayoutParams(0,d(44),1f))
         header.addView(button(if(dark) "☀ 주간" else "☾ 야간") { dark=!dark; save(); build() },LinearLayout.LayoutParams(d(90),d(42)))
         root.addView(header)
         space(root,8)
