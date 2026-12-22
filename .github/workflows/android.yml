@@ -31,19 +31,20 @@ jobs:
       - name: Guidance regression checks
         run: |
           mkdir -p build/guidance-tests
-          javac -d build/guidance-tests app/src/main/java/com/metatoriworld/metanavigation/GuidanceHealth.java tests/GuidanceHealthTest.java app/src/main/java/com/metatoriworld/metanavigation/DriveMotion.java tests/DriveMotionTest.java
+          javac -d build/guidance-tests app/src/main/java/com/metatoriworld/metanavigation/GuidanceHealth.java tests/GuidanceHealthTest.java app/src/main/java/com/metatoriworld/metanavigation/DriveMotion.java tests/DriveMotionTest.java app/src/main/java/com/metatoriworld/metanavigation/GuidePresentation.java tests/GuidePresentationTest.java
           java -cp build/guidance-tests com.metatoriworld.metanavigation.GuidanceHealthTest
           java -cp build/guidance-tests com.metatoriworld.metanavigation.DriveMotionTest
+          java -cp build/guidance-tests com.metatoriworld.metanavigation.GuidePresentationTest
       - name: Build and lint
         run: gradle --no-daemon :app:assembleDebug :app:lintDebug
       - name: Name APK
         run: |
           mkdir -p export
-          cp app/build/outputs/apk/debug/app-debug.apk export/META-NAV-v0.8.1.apk
+          cp app/build/outputs/apk/debug/app-debug.apk export/META-NAV-v0.8.2.apk
       - name: Export APK
         uses: actions/upload-artifact@v4
         with:
-          name: meta-navigation-v0.8.1
-          path: export/META-NAV-v0.8.1.apk
+          name: meta-navigation-v0.8.2
+          path: export/META-NAV-v0.8.2.apk
           if-no-files-found: error
 
