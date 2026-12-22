@@ -38,6 +38,7 @@ import com.kakaomobility.knsdk.guidance.knguidance.citsguide.KNGuide_Cits
 import com.kakaomobility.knsdk.trip.kntrip.KNTrip
 import com.kakaomobility.knsdk.trip.kntrip.knroute.KNRoute
 import com.kakaomobility.knsdk.ui.view.KNNaviView
+import com.metatoriworld.metanavigation.databinding.StockNaviBinding
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
@@ -166,7 +167,7 @@ class KakaoActivity : AppCompatActivity(), KNGuidance_GuideStateDelegate,
             val userId = prefs.getString("installation_id",null) ?: UUID.randomUUID().toString().also {
                 prefs.edit().putString("installation_id",it).apply()
             }
-            KNSDK.initializeWithAppKey(value,"0.9.0",userId) { error ->
+            KNSDK.initializeWithAppKey(value,"0.9.1",userId) { error ->
                 runOnUiThread {
                     busy = false
                     if(isFinishing || isDestroyed) return@runOnUiThread
@@ -271,8 +272,9 @@ class KakaoActivity : AppCompatActivity(), KNGuidance_GuideStateDelegate,
         if(!hasPermission() || !foreground) return
         try {
             val g = KNSDK.sharedGuidance() ?: error("SDK guidance unavailable")
-            setContentView(R.layout.stock_navi)
-            val view = findViewById<KNNaviView>(R.id.stock_navi_view)
+            val binding = StockNaviBinding.inflate(layoutInflater)
+            setContentView(binding.root)
+            val view = binding.stockNaviView
             naviView = view
             guide = g
             g.guideStateDelegate = this
@@ -284,8 +286,17 @@ class KakaoActivity : AppCompatActivity(), KNGuidance_GuideStateDelegate,
             g.useBackgroundUpdate = false
             syncLifecycle()
             view.initWithGuidance(g,trip,priority,avoid)
-        } catch(e: Exception) { stopGuide(); showHome(); fail("순정 화면 열기 실패",e) }
-        catch(e: LinkageError) { stopGuide(); showHome(); fail("순정 SDK 로딩 실패",e) }
+        } catch(e: Exception) { stopGuide(); showHome(); showNaviError(e) }
+        catch(e: LinkageError) { stopGuide(); showHome(); showNaviError(e) }
+    }
+    private fun showNaviError(error: Throwable) {
+        fail("순정 화면 열기 실패",error)
+        val details = generateSequence(error) { it.cause }.take(8).joinToString("\n\n") {
+            it.javaClass.name + ": " + (it.message ?: "")
+        }
+        AlertDialog.Builder(this).setTitle("지도 초기화 오류")
+            .setMessage(details).setNeutralButton("오류 복사") { _, _ -> copy(details) }
+            .setPositiveButton("닫기",null).show()
     }
     private fun stopGuide() {
         val g = guide ?: return

@@ -8,7 +8,7 @@
         <item name="android:statusBarColor">#101720</item>
         <item name="android:navigationBarColor">#101720</item>
     </style>
-    <style name="KakaoGuideTheme" parent="Theme.AppCompat.DayNight.NoActionBar">
+    <style name="KakaoGuideTheme" parent="Theme.MaterialComponents.DayNight.NoActionBar">
         <item name="colorAccent">#41E2BC</item>
         <item name="android:windowBackground">#101720</item>
         <item name="android:statusBarColor">#101720</item>
