@@ -51,20 +51,20 @@ jobs:
       - name: Name APK
         run: |
           mkdir -p export
-          cp app/build/outputs/apk/debug/app-debug.apk export/META-NAV-v0.9.2-stock.apk
+          cp app/build/outputs/apk/debug/app-debug.apk export/META-NAV-v0.9.3-stock.apk
       - name: APK signing certificate
         shell: bash
         run: |
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs export/META-NAV-v0.9.2-stock.apk | tee export/signing-certificate.txt
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs export/META-NAV-v0.9.3-stock.apk | tee export/signing-certificate.txt
           sha1=$(awk '/Signer #1 certificate SHA-1 digest:/ {print $NF}' export/signing-certificate.txt)
           test "${#sha1}" -eq 40
           printf "%s" "$sha1" | xxd -r -p | openssl base64 | tee export/kakao-key-hash.txt
       - name: Export APK
         uses: actions/upload-artifact@v4
         with:
-          name: meta-navigation-v0.9.2-stock
+          name: meta-navigation-v0.9.3-stock
           path: |
-            export/META-NAV-v0.9.2-stock.apk
+            export/META-NAV-v0.9.3-stock.apk
             export/kakao-key-hash.txt
           if-no-files-found: error
 

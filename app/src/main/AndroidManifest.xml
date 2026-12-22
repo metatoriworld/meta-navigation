@@ -10,7 +10,7 @@
         <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
     </queries>
     <application android:allowBackup="false" android:label="META NAV 순정" android:icon="@drawable/ic_launcher" android:theme="@style/AppTheme" android:supportsRtl="true">
-        <activity android:name=".KakaoActivity" android:theme="@style/KakaoGuideTheme" android:enableOnBackInvokedCallback="false" android:exported="true" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize" android:resizeableActivity="true">
+        <activity android:name=".KakaoActivity" android:theme="@style/KakaoGuideTheme" android:enableOnBackInvokedCallback="false" android:exported="true" android:launchMode="singleTask" android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout|uiMode" android:resizeableActivity="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>

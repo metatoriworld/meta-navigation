@@ -69,8 +69,8 @@ class KakaoActivity : AppCompatActivity(), KNGuidance_GuideStateDelegate,
     private var guide: KNGuidance? = null
     private var sdkForeground = false
     private var sdkActive = false
-    private var foreground = false
-    private var resumed = false
+    @Volatile private var foreground = false
+    @Volatile private var resumed = false
     private var busy = false
     private var pendingKey: String? = null
     private var pendingSave = false
@@ -79,6 +79,81 @@ class KakaoActivity : AppCompatActivity(), KNGuidance_GuideStateDelegate,
     private var startWaiter: ((Location) -> Unit)? = null
     private var requestId = 0L
     private var routeDialog: AlertDialog? = null
+    private data class SavedSession(val mode: String, val name: String = "", val lon: Double = 0.0,
+        val lat: Double = 0.0, val option: Int = 0)
+    private var restoreAttempted = false
+    private var reconnectAttempted = false
+    @Volatile private var backgroundEnded = false
+    private var authenticating = false
+    private var compactHeader: CompactHeader? = null
+    private fun trace(event: String) {
+        val last = prefs.getString("session_diagnostics", "").orEmpty()
+        prefs.edit().putString("session_diagnostics", (last + "\n" + SystemClock.elapsedRealtime() / 1000 + " " + event).takeLast(1800)).apply()
+    }
+    private fun saveSession(s: SavedSession) {
+        prefs.edit().putString("guide_mode", s.mode).putString("guide_name", s.name)
+            .putString("guide_lon", s.lon.toString()).putString("guide_lat", s.lat.toString())
+            .putInt("guide_option", s.option).putLong("guide_saved_at", System.currentTimeMillis()).commit()
+    }
+    private fun clearSession() {
+        prefs.edit().remove("guide_mode").remove("guide_name").remove("guide_lon").remove("guide_lat")
+            .remove("guide_option").remove("guide_saved_at").commit()
+    }
+    private fun savedSession(): SavedSession? {
+        val mode = prefs.getString("guide_mode", null) ?: return null
+        val age = System.currentTimeMillis() - prefs.getLong("guide_saved_at", 0)
+        if (age !in 0L..21_600_000L) { clearSession(); return null }
+        if (mode == "safety") return SavedSession(mode)
+        if (mode != "route") { clearSession(); return null }
+        val lon = prefs.getString("guide_lon", null)?.toDoubleOrNull()
+        val lat = prefs.getString("guide_lat", null)?.toDoubleOrNull()
+        if (lon == null || lat == null || lon !in -180.0..180.0 || lat !in -90.0..90.0) {
+            clearSession(); return null
+        }
+        return SavedSession(mode, prefs.getString("guide_name", "이전 목적지").orEmpty(),
+            lon, lat, prefs.getInt("guide_option", 0).coerceIn(0,routeOptions.lastIndex))
+    }
+    private fun resumeSavedSession(manual: Boolean = false) {
+        if (isFinishing || isDestroyed || !resumed || !foreground || !authenticated || !hasPermission() ||
+            busy || authenticating || naviView != null || (!manual && restoreAttempted)) return
+        val s = savedSession() ?: return
+        restoreAttempted = true
+        trace("restore " + s.mode)
+        priority = routeOptions[s.option]
+        if (s.mode == "safety") {
+            showNavi(null,s)
+            return
+        }
+        findStart { start ->
+            val result = FloatArray(1)
+            Location.distanceBetween(start.latitude,start.longitude,s.lat,s.lon,result)
+            if (!manual && result[0] <= 50f) {
+                busy = false
+                status.text = "이전 목적지 인근입니다. 계속 안내하려면 이전 안내 이어가기를 선택하세요."
+                return@findStart
+            }
+            createTrip(start,s.name,s.lon,s.lat,true)
+        }
+    }
+    private fun recoverOnResume() {
+        if (!foreground || !resumed || isFinishing || isDestroyed) return
+        if (backgroundEnded) {
+            backgroundEnded = false
+            trace("rebuild ended background guide")
+            stopGuide(false)
+            if (authenticated) showHome()
+        }
+        if (!authenticated && !reconnectAttempted && !authenticating && savedSession() != null && hasPermission()) {
+            val key = prefs.getString("native_app_key", "").orEmpty()
+            if (key.isNotBlank()) {
+                reconnectAttempted = true
+                pendingSave = true
+                connect(key)
+                return
+            }
+        }
+        resumeSavedSession()
+    }
     private lateinit var root: LinearLayout
     private lateinit var status: TextView
 
@@ -96,6 +171,7 @@ class KakaoActivity : AppCompatActivity(), KNGuidance_GuideStateDelegate,
                 } else if (!busy) finish()
             }
         })
+        trace("create savedInstance=" + (savedInstanceState != null) + " savedGuide=" + (savedSession() != null))
         if(authenticated && hasPermission()) showHome() else showConnect()
     }
 
@@ -169,6 +245,8 @@ class KakaoActivity : AppCompatActivity(), KNGuidance_GuideStateDelegate,
         }
     }
     private fun connect(value: String) {
+        if (authenticating) return
+        authenticating = true
         busy = true; status.text = "카카오 SDK 인증 중…"
         try {
             if(!installed) {
@@ -179,9 +257,10 @@ class KakaoActivity : AppCompatActivity(), KNGuidance_GuideStateDelegate,
             val userId = prefs.getString("installation_id",null) ?: UUID.randomUUID().toString().also {
                 prefs.edit().putString("installation_id",it).apply()
             }
-            KNSDK.initializeWithAppKey(value,"0.9.2",userId) { error ->
+            KNSDK.initializeWithAppKey(value,"0.9.3",userId) { error ->
                 runOnUiThread {
                     busy = false
+                    authenticating = false
                     if(isFinishing || isDestroyed) return@runOnUiThread
                     if(error != null) status.text = "인증 실패 (${error.code}) · 패키지명, 키 해시, 앱 키를 확인하세요."
                     else {
@@ -189,11 +268,12 @@ class KakaoActivity : AppCompatActivity(), KNGuidance_GuideStateDelegate,
                         if(pendingSave) prefs.edit().putString("native_app_key",value).apply()
                         else prefs.edit().remove("native_app_key").apply()
                         syncLifecycle(); showHome()
+                        handler.post { recoverOnResume() }
                     }
                 }
             }
-        } catch(e: Exception) { fail("인증 초기화 실패",e) }
-        catch(e: LinkageError) { fail("SDK 로딩 실패",e) }
+        } catch(e: Exception) { authenticating = false; fail("인증 초기화 실패",e) }
+        catch(e: LinkageError) { authenticating = false; fail("SDK 로딩 실패",e) }
     }
     private fun fail(label: String, e: Throwable? = null) {
         busy = false
@@ -202,6 +282,10 @@ class KakaoActivity : AppCompatActivity(), KNGuidance_GuideStateDelegate,
     private fun showHome() {
         layout("카카오 순정 UI")
         status.text = "카카오 인증 완료 · 정차 상태에서만 시험"
+        if(savedSession() != null) {
+            button("이전 안내 이어가기") { resumeSavedSession(true) }
+            button("이전 안내 종료") { clearSession(); restoreAttempted = true; showHome() }
+        }
         val destination = EditText(this).apply { hint = "목적지 주소 또는 장소명"; setSingleLine(true) }
         root.addView(destination)
         val options = Spinner(this).apply {
@@ -218,6 +302,7 @@ class KakaoActivity : AppCompatActivity(), KNGuidance_GuideStateDelegate,
             button("안내 유지 알림 허용") { requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 202) }
         }
         note("목적지 검색은 기기 주소 검색을 사용합니다. 경로/예상 시간은 카카오 SDK 기준입니다.")
+        button("안내 복귀 진단 복사") { copy(prefs.getString("session_diagnostics", "진단 없음").orEmpty()) }
         warmLocation()
     }
     private fun search(query: String) {
@@ -307,7 +392,7 @@ class KakaoActivity : AppCompatActivity(), KNGuidance_GuideStateDelegate,
         latestLocation = null
         startWaiter = null
     }
-    private fun createTrip(start: Location, name: String, longitude: Double, latitude: Double) {
+    private fun createTrip(start: Location, name: String, longitude: Double, latitude: Double, restoring: Boolean = false) {
         if(!foreground || isDestroyed) { busy = false; return }
         val id = requestId
         val selectedPriority = priority
@@ -327,6 +412,13 @@ class KakaoActivity : AppCompatActivity(), KNGuidance_GuideStateDelegate,
                             busy = false
                             if(routeError != null || routes.isNullOrEmpty()) fail("경로 검색 실패")
                             else {
+                                val session = SavedSession("route",name,longitude,latitude,
+                                    routeOptions.indexOf(selectedPriority).coerceAtLeast(0))
+                                if (restoring) {
+                                    trace("restore route ready")
+                                    showNavi(trip,session)
+                                    return@runOnUiThread
+                                }
                                 val route = routes.first()
                                 val minutes = (route.totalTime.toLong().coerceAtLeast(0) + 59) / 60
                                 val arrival = android.text.format.DateFormat.getTimeFormat(this@KakaoActivity)
@@ -339,7 +431,7 @@ class KakaoActivity : AppCompatActivity(), KNGuidance_GuideStateDelegate,
                                         "\n교통 상황에 따라 달라질 수 있습니다.")
                                     .setNegativeButton("취소", null)
                                     .setPositiveButton("안내 시작") { _, _ ->
-                                        if (foreground && requestId == id) showNavi(trip)
+                                        if (foreground && requestId == id) showNavi(trip,session)
                                     }.show()
                             }
                         }
@@ -349,10 +441,13 @@ class KakaoActivity : AppCompatActivity(), KNGuidance_GuideStateDelegate,
         } catch(e: Exception) { fail("경로 생성 실패",e) }
         catch(e: LinkageError) { fail("SDK 경로 생성 실패",e) }
     }
-    private fun showNavi(trip: KNTrip?) {
+    private fun showNavi(trip: KNTrip?, session: SavedSession = SavedSession("safety")) {
         if(!hasPermission() || !foreground || naviView != null) return
         cancelLocation()
         requestId++
+        saveSession(session)
+        backgroundEnded = false
+        trace("open " + session.mode)
         try {
             val g = KNSDK.sharedGuidance() ?: error("SDK guidance unavailable")
             val binding = StockNaviBinding.inflate(layoutInflater)
@@ -368,17 +463,18 @@ class KakaoActivity : AppCompatActivity(), KNGuidance_GuideStateDelegate,
             g.citsGuideDelegate = this
             g.useBackgroundUpdate = true
             view.guideStateDelegate = this
-            // Do not resize the SDK's private heading layout. Keep Android insets managed by the window.
+            // Use the public SDK direction component and Android layout APIs only.
             androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, true)
             syncLifecycle()
             view.initWithGuidance(g,trip,priority,avoid)
+            compactHeader = CompactHeader(view).also { it.attach() }
             try {
                 startForegroundService(Intent(this, NavigationSessionService::class.java))
             } catch (e: Exception) {
                 Toast.makeText(this,"백그라운드 위치 유지 실패 · 앱을 열린 상태로 사용하세요.",Toast.LENGTH_LONG).show()
             }
-        } catch(e: Exception) { stopGuide(); showHome(); showNaviError(e) }
-        catch(e: LinkageError) { stopGuide(); showHome(); showNaviError(e) }
+        } catch(e: Exception) { trace("open failed " + e.javaClass.simpleName); stopGuide(false); showHome(); showNaviError(e) }
+        catch(e: LinkageError) { trace("open linkage failed"); stopGuide(false); showHome(); showNaviError(e) }
     }
     private fun showNaviError(error: Throwable) {
         fail("순정 화면 열기 실패",error)
@@ -389,12 +485,16 @@ class KakaoActivity : AppCompatActivity(), KNGuidance_GuideStateDelegate,
             .setMessage(details).setNeutralButton("오류 복사") { _, _ -> copy(details) }
             .setPositiveButton("닫기",null).show()
     }
-    private fun stopGuide() {
+    private fun stopGuide(clear: Boolean = true) {
+        if (clear) clearSession()
+        compactHeader?.detach()
+        compactHeader = null
         stopService(Intent(this, NavigationSessionService::class.java))
-        val g = guide ?: return
+        val g = guide
         naviView?.guideStateDelegate = null
         guide = null
         naviView = null
+        if (g == null) return
         runCatching {
             g.guideStateDelegate = null
             g.locationGuideDelegate = null
@@ -411,7 +511,13 @@ class KakaoActivity : AppCompatActivity(), KNGuidance_GuideStateDelegate,
         if(resumed && !sdkActive) { KNSDK.handleDidBecomeActive(); sdkActive = true }
     }
     override fun onStart() { super.onStart(); foreground = true; syncLifecycle(); warmLocation() }
-    override fun onResume() { super.onResume(); resumed = true; syncLifecycle() }
+    override fun onResume() {
+        super.onResume()
+        resumed = true
+        trace("resume guide=" + (naviView != null))
+        syncLifecycle()
+        handler.post { recoverOnResume() }
+    }
     override fun onPause() {
         resumed = false
         if(sdkActive) { runCatching { KNSDK.handleWillResignActive() }; sdkActive = false }
@@ -419,11 +525,14 @@ class KakaoActivity : AppCompatActivity(), KNGuidance_GuideStateDelegate,
     }
     override fun onStop() {
         foreground = false
+        restoreAttempted = false
+        trace("stop guide=" + (naviView != null))
+        if (naviView != null) savedSession()?.let { saveSession(it) }
         cancelLocation()
         requestId++
         routeDialog?.dismiss(); routeDialog = null
         if (busy && naviView == null && authenticated && ::status.isInitialized) status.text = "화면 복귀 후 다시 검색하세요."
-        busy = false
+        busy = authenticating
         // Do not stop a live guidance session simply because another app becomes visible.
         if(sdkForeground) { runCatching { KNSDK.handleDidEnterBackground() }; sdkForeground = false }
         super.onStop()
@@ -432,7 +541,8 @@ class KakaoActivity : AppCompatActivity(), KNGuidance_GuideStateDelegate,
         cancelLocation()
         routeDialog?.dismiss(); routeDialog = null
         handler.removeCallbacksAndMessages(null)
-        stopGuide()
+        trace("destroy finishing=" + isFinishing)
+        stopGuide(isFinishing)
         super.onDestroy()
     }
 
@@ -440,10 +550,18 @@ class KakaoActivity : AppCompatActivity(), KNGuidance_GuideStateDelegate,
     override fun naviViewGuideEnded() {
         // Let the SDK finish its UI callback before removing the view.
         val endedView = naviView
+        val inBackground = !resumed || !foreground
         handler.post {
             if (endedView != null && naviView === endedView && !isFinishing && !isDestroyed) {
-                stopGuide()
-                showHome()
+                trace("view ended background=" + inBackground)
+                if(inBackground) {
+                    backgroundEnded = true
+                    if(resumed && foreground) recoverOnResume()
+                } else {
+                    backgroundEnded = false
+                    stopGuide()
+                    showHome()
+                }
             }
         }
     }
@@ -451,9 +569,19 @@ class KakaoActivity : AppCompatActivity(), KNGuidance_GuideStateDelegate,
     // Forward all guidance events to the official view, without custom positioning, voice, or graphics.
     override fun guidanceGuideStarted(guidance: KNGuidance) { naviView?.guidanceGuideStarted(guidance) }
     override fun guidanceGuideEnded(guidance: KNGuidance) {
-        if (guide !== guidance) return
-        stopService(Intent(this, NavigationSessionService::class.java))
-        naviView?.guidanceGuideEnded(guidance,true)
+        val inBackground = !resumed || !foreground
+        handler.post {
+            if (guide !== guidance) return@post
+            trace("sdk ended background=" + inBackground)
+            if(inBackground) {
+                backgroundEnded = true
+                if(resumed && foreground) recoverOnResume()
+            } else {
+                clearSession()
+                stopService(Intent(this, NavigationSessionService::class.java))
+                naviView?.guidanceGuideEnded(guidance,true)
+            }
+        }
     }
     override fun guidanceCheckingRouteChange(guidance: KNGuidance) { naviView?.guidanceCheckingRouteChange(guidance) }
     override fun guidanceRouteUnchanged(guidance: KNGuidance) { naviView?.guidanceRouteUnchanged(guidance) }
