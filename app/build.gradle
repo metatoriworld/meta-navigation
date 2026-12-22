@@ -6,11 +6,11 @@ android {
     namespace 'com.metatoriworld.metanavigation'
     compileSdk 35
     defaultConfig {
-        applicationId 'com.metatoriworld.metanavigation'
+        applicationId 'com.metatoriworld.metanavigation.stock'
         minSdk 26
         targetSdk 34
-        versionCode 18
-        versionName '0.8.2'
+        versionCode 19
+        versionName '0.9.0-stock'
         ndk { abiFilters 'arm64-v8a', 'armeabi-v7a' }
     }
     compileOptions {
@@ -25,8 +25,8 @@ dependencies {
     implementation 'androidx.appcompat:appcompat:1.7.0'
     // Align the SDK's legacy transitive Material drawables with current AndroidX.
     implementation 'com.google.android.material:material:1.12.0'
-    implementation 'com.kakaomobility.knsdk:knsdk:1.12.8-hotfix06'
-    kakaoSdk 'com.kakaomobility.knsdk:knsdk:1.12.8-hotfix06'
+    implementation 'com.kakaomobility.knsdk:knsdk_ui:1.12.8-hotfix06'
+    kakaoSdk 'com.kakaomobility.knsdk:knsdk_ui:1.12.8-hotfix06'
 }
 tasks.register('verifyKakaoSdk') {
     doLast { configurations.kakaoSdk.resolve().each { println it.name } }
