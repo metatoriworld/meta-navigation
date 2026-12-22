@@ -368,11 +368,10 @@ class KakaoActivity : AppCompatActivity(), KNGuidance_GuideStateDelegate,
             g.citsGuideDelegate = this
             g.useBackgroundUpdate = true
             view.guideStateDelegate = this
-            // The activity content is already laid out below Android's system status bar.
-            view.statusbarHeight = 0
+            // Do not resize the SDK's private heading layout. Keep Android insets managed by the window.
+            androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, true)
             syncLifecycle()
             view.initWithGuidance(g,trip,priority,avoid)
-            view.statusbarHeight = 0
             try {
                 startForegroundService(Intent(this, NavigationSessionService::class.java))
             } catch (e: Exception) {

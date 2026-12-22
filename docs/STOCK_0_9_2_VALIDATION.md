@@ -2,7 +2,7 @@
 
 Official Kakao Directions SDK with UI remains pinned to 1.12.8-hotfix06. The former custom-navigation main branch is unchanged.
 
-- Native KNNaviView statusbarHeight is set to zero because the activity is already inset by Android's system status bar.
+- Android system insets are explicitly managed by the window. The pinned SDK has a private statusbarHeight, despite the public reference, so the internal blue heading spacing is unchanged pending a supported API.
 - A temporary app switch no longer ends the SDK guidance. The documented SDK lifecycle is forwarded, background update enabled, and a user-started location foreground service maintains eligibility for background location.
 - On explicit navigation exit or activity destruction the foreground service and guidance are stopped. Process termination is not automatically recovered.
 - GPS prewarms on the visible search screen only, rejects mocked/inaccurate/stale fixes, and is cancelled before SDK guidance. A cancellable wait is used if no valid fix exists.
