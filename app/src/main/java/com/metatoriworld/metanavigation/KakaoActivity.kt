@@ -1114,7 +1114,8 @@ class KakaoActivity : AppCompatActivity(), LocationListener, KNGuidance_GuideSta
                 directionText?.text="안전운전 모드"
                 status.text="안전운전 시험 안내 중"
                 nextDirectionText?.visibility=View.GONE;laneRow?.visibility=View.GONE;junctionImage?.visibility=View.GONE
-                refreshSafetyMode(guidance)
+                safetyData=guidance.safetyGuide?.safetiesOnGuide.orEmpty()
+                refreshSafetyMode()
                 return
             }
             if(!matched.valid||!matched.posTrust||!matched.pos.x.isFinite()||!matched.pos.y.isFinite()){
