@@ -19,10 +19,14 @@ import android.os.SystemClock
 import android.text.InputType
 import android.util.Base64
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.*
 import androidx.appcompat.app.AppCompatActivity
 import androidx.activity.OnBackPressedCallback
 import com.kakaomobility.knsdk.KNSDK
+import com.kakaomobility.knsdk.KNSearchReqType
+import com.kakaomobility.knsdk.common.objects.KNSearchPOI
 import com.kakaomobility.knsdk.KNRoutePriority
 import com.kakaomobility.knsdk.KNRouteAvoidOption
 import com.kakaomobility.knsdk.common.objects.KNError
@@ -257,7 +261,7 @@ class KakaoActivity : AppCompatActivity(), KNGuidance_GuideStateDelegate,
             val userId = prefs.getString("installation_id",null) ?: UUID.randomUUID().toString().also {
                 prefs.edit().putString("installation_id",it).apply()
             }
-            KNSDK.initializeWithAppKey(value,"0.9.3",userId) { error ->
+            KNSDK.initializeWithAppKey(value,"0.9.4",userId) { error ->
                 runOnUiThread {
                     busy = false
                     authenticating = false
@@ -280,51 +284,167 @@ class KakaoActivity : AppCompatActivity(), KNGuidance_GuideStateDelegate,
         status.text = label + (e?.javaClass?.simpleName?.let { " ($it)" } ?: "")
     }
     private fun showHome() {
-        layout("카카오 순정 UI")
+        layout("META NAV · v0.9.4")
         status.text = "카카오 인증 완료 · 정차 상태에서만 시험"
         if(savedSession() != null) {
             button("이전 안내 이어가기") { resumeSavedSession(true) }
             button("이전 안내 종료") { clearSession(); restoreAttempted = true; showHome() }
         }
-        val destination = EditText(this).apply { hint = "목적지 주소 또는 장소명"; setSingleLine(true) }
+        val destination = EditText(this).apply {
+            hint = "목적지 주소 또는 장소명"
+            setSingleLine(true)
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+        }
         root.addView(destination)
         val options = Spinner(this).apply {
             adapter = ArrayAdapter(this@KakaoActivity, android.R.layout.simple_spinner_dropdown_item, routeLabels)
             setSelection(routeOptions.indexOf(priority).coerceAtLeast(0))
         }
         root.addView(options)
-        button("목적지 검색") {
+        val submitSearch = {
             priority = routeOptions[options.selectedItemPosition.coerceIn(0, routeOptions.lastIndex)]
+            (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(destination.windowToken,0)
             search(destination.text.toString().trim())
+        }
+        button("목적지 검색", submitSearch)
+        destination.setOnEditorActionListener { _, action, _ ->
+            if (action == EditorInfo.IME_ACTION_SEARCH) {
+                if (!busy) submitSearch()
+                else Toast.makeText(this,"검색 중입니다.",Toast.LENGTH_SHORT).show()
+                true
+            } else false
         }
         button("안전운전 시작 · 목적지 없이 지도") { showNavi(null) }
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             button("안내 유지 알림 허용") { requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 202) }
         }
-        note("목적지 검색은 기기 주소 검색을 사용합니다. 경로/예상 시간은 카카오 SDK 기준입니다.")
+        note("카카오 SDK 주소·장소명 검색 · 정확한 출발 위치 확인 후 경로 탐색")
         button("안내 복귀 진단 복사") { copy(prefs.getString("session_diagnostics", "진단 없음").orEmpty()) }
         warmLocation()
     }
+    private data class DestinationResult(val name: String, val address: String, val lon: Double, val lat: Double) {
+        val label: String get() = if (address.isBlank() || address == name) name else name + "\n" + address
+        fun valid() = lon.isFinite() && lat.isFinite() && lon in -180.0..180.0 &&
+            lat in -90.0..90.0 && (lon != 0.0 || lat != 0.0)
+    }
+
+    // Position is only used to rank nearby search results; fresh GPS remains mandatory for routing.
+    @SuppressLint("MissingPermission")
+    private fun searchLocation(): Location? {
+        fun suitable(l: Location) = !l.isFromMockProvider && l.hasAccuracy() &&
+            l.accuracy in 0f..1000f && SystemClock.elapsedRealtimeNanos() - l.elapsedRealtimeNanos in 0L..300_000_000_000L
+        if (!hasPermission()) return null
+        return try {
+            (listOfNotNull(latestLocation) + locationManager.allProviders.mapNotNull {
+                runCatching { locationManager.getLastKnownLocation(it) }.getOrNull()
+            }).filter { suitable(it) }.maxByOrNull { it.elapsedRealtimeNanos }
+        } catch (_: Exception) { null }
+    }
+
+    private fun sdkDestination(poi: KNSearchPOI, query: String): DestinationResult? {
+        return try {
+            val point = poi.pos ?: return null
+            val wgs = KNSDK.convertKATECToWGS84(point.x,point.y) ?: return null
+            val name = poi.name.orEmpty().ifBlank { query }
+            val address = poi.rnAddress.orEmpty().ifBlank { poi.address.orEmpty() }
+            DestinationResult(name,address,wgs.x,wgs.y).takeIf { it.valid() }
+        } catch (_: Exception) { null }
+    }
+
+    private fun presentSearchResults(results: List<DestinationResult>, source: String, id: Long) {
+        if(isFinishing || isDestroyed || !foreground || requestId != id || !busy) return
+        busy = false
+        val choices = results.filter { it.valid() }.distinctBy { Triple(it.name,it.lon,it.lat) }.take(30)
+        if (choices.isEmpty()) {
+            status.text = "검색 결과 없음 · 장소명 또는 도로명 주소를 확인하세요."
+            return
+        }
+        status.text = source + " · " + choices.size + "개 결과"
+        trace("search results " + choices.size)
+        routeDialog = AlertDialog.Builder(this).setTitle("목적지 선택")
+            .setItems(choices.map { it.label }.toTypedArray()) { _, i ->
+                val dest = choices[i]
+                routeDialog = AlertDialog.Builder(this).setMessage(dest.label).setNegativeButton("취소",null)
+                    .setPositiveButton("경로 검색") { _, _ ->
+                        if (foreground && requestId == id) findStart { start ->
+                            createTrip(start,dest.name,dest.lon,dest.lat)
+                        }
+                    }.show()
+            }.show()
+    }
+
     private fun search(query: String) {
         if(query.isBlank()) { status.text = "목적지를 입력하세요."; return }
+        if(!authenticated || !foreground || busy) return
         val id = ++requestId
-        busy = true; status.text = "목적지 검색 중…"
-        Thread {
-            val results = try {
-                Geocoder(this, Locale.KOREA).getFromLocationName(query,5)?.filter { it.hasLatitude() && it.hasLongitude() }.orEmpty()
-            } catch(_: Exception) { emptyList() }
-            runOnUiThread {
-                if(isFinishing || isDestroyed || !foreground || requestId != id) return@runOnUiThread
-                busy = false
-                if(results.isEmpty()) { status.text = "검색 결과 없음 · 도로명 주소로 다시 검색하세요."; return@runOnUiThread }
-                val labels = results.map { it.getAddressLine(0) ?: it.featureName ?: query }
-                routeDialog = AlertDialog.Builder(this).setTitle("목적지 선택").setItems(labels.toTypedArray()) { _, i ->
-                    val dest = results[i]
-                    routeDialog = AlertDialog.Builder(this).setMessage(labels[i]).setNegativeButton("취소",null)
-                        .setPositiveButton("경로 검색") { _, _ -> findStart { start -> createTrip(start,labels[i],dest.longitude,dest.latitude) } }.show()
-                }.show()
+        val keyword = java.text.Normalizer.normalize(query,java.text.Normalizer.Form.NFC)
+        busy = true
+        status.text = "카카오 주소·장소명 검색 중…"
+        trace("search sdk requested")
+        var fallbackStarted = false
+        fun pending() = !isFinishing && !isDestroyed && foreground && requestId == id && busy
+
+        // The system address service remains an explicitly labeled fallback, not the primary search.
+        fun fallback(reason: String) {
+            if(!pending() || fallbackStarted) return
+            fallbackStarted = true
+            trace("search fallback " + reason)
+            status.text = "카카오 검색 " + reason + " · 기기 주소 검색 중…"
+            Thread {
+                var failure = ""
+                val results = try {
+                    Geocoder(this, Locale.KOREA).getFromLocationName(keyword,10).orEmpty()
+                        .filter { it.hasLatitude() && it.hasLongitude() }
+                        .map {
+                            val addr = it.getAddressLine(0).orEmpty()
+                            DestinationResult(it.featureName.orEmpty().ifBlank { addr.ifBlank { keyword } },
+                                addr,it.longitude,it.latitude)
+                        }.filter { it.valid() }
+                } catch(e: Exception) {
+                    failure = e.javaClass.simpleName
+                    emptyList()
+                }
+                runOnUiThread {
+                    if(!pending()) return@runOnUiThread
+                    if(results.isNotEmpty()) presentSearchResults(results,"기기 주소 검색 (보조)",id)
+                    else {
+                        busy = false
+                        status.text = "카카오 검색 " + reason +
+                            if(failure.isBlank()) " · 주소 검색 결과 없음" else " · 기기 검색 실패 (" + failure + ")"
+                        trace("search no results " + failure)
+                    }
+                }
+            }.start()
+            handler.postDelayed({
+                if(pending() && fallbackStarted) {
+                    requestId++
+                    busy = false
+                    status.text = "검색 응답 시간 초과 · 인터넷 연결 확인 후 다시 검색하세요."
+                    trace("search fallback timeout")
+                }
+            }, 12000)
+        }
+        try {
+            val near = searchLocation()?.let { KNSDK.convertWGS84ToKATEC(it.longitude,it.latitude) }
+            // No fabricated location: zero coordinates request search without a known nearby bias.
+            KNSDK.reqSearch(keyword,1,20,KNSearchReqType.KNSearchReqType_1,
+                near?.x?.roundToInt() ?: 0, near?.y?.roundToInt() ?: 0) { error,result ->
+                runOnUiThread {
+                    if(!pending() || fallbackStarted) return@runOnUiThread
+                    if(error != null) { fallback("실패 (" + error.code + ")"); return@runOnUiThread }
+                    try {
+                        val places = result?.placeResult?.poiList.orEmpty().filterNotNull().mapNotNull { sdkDestination(it,keyword) }
+                        val addresses = result?.addressResult?.poiList.orEmpty().filterNotNull().mapNotNull { sdkDestination(it,keyword) }
+                        val choices = places + addresses
+                        if(choices.isEmpty()) fallback("결과 없음")
+                        else presentSearchResults(choices,"카카오 검색",id)
+                    } catch(e: Exception) { fallback("결과 처리 실패 (" + e.javaClass.simpleName + ")") }
+                    catch(e: LinkageError) { fallback("결과 처리 오류 (" + e.javaClass.simpleName + ")") }
+                }
             }
-        }.start()
+        } catch(e: Exception) { fallback("요청 실패 (" + e.javaClass.simpleName + ")") }
+        catch(e: LinkageError) { fallback("SDK 오류 (" + e.javaClass.simpleName + ")") }
+        handler.postDelayed({ if(pending() && !fallbackStarted) fallback("응답 시간 초과") }, 12000)
     }
     private fun usable(l: Location): Boolean =
         !l.isFromMockProvider && l.hasAccuracy() && l.accuracy in 0f..40f &&
@@ -405,12 +525,12 @@ class KakaoActivity : AppCompatActivity(), KNGuidance_GuideStateDelegate,
             KNSDK.makeTripWithStart(from,to,null) { error, trip ->
                 runOnUiThread {
                     if(isDestroyed || !foreground || requestId != id) return@runOnUiThread
-                    if(error != null || trip == null) { fail("경로 생성 실패"); return@runOnUiThread }
+                    if(error != null || trip == null) { fail("경로 생성 실패" + (error?.code?.let { " ($it)" } ?: "")); return@runOnUiThread }
                     trip.routeWithPriority(selectedPriority,avoid) { routeError, routes ->
                         runOnUiThread {
                             if(isDestroyed || !foreground || requestId != id) return@runOnUiThread
                             busy = false
-                            if(routeError != null || routes.isNullOrEmpty()) fail("경로 검색 실패")
+                            if(routeError != null || routes.isNullOrEmpty()) fail("경로 검색 실패" + (routeError?.code?.let { " ($it)" } ?: ""))
                             else {
                                 val session = SavedSession("route",name,longitude,latitude,
                                     routeOptions.indexOf(selectedPriority).coerceAtLeast(0))
@@ -440,6 +560,14 @@ class KakaoActivity : AppCompatActivity(), KNGuidance_GuideStateDelegate,
             }
         } catch(e: Exception) { fail("경로 생성 실패",e) }
         catch(e: LinkageError) { fail("SDK 경로 생성 실패",e) }
+        handler.postDelayed({
+            if (requestId == id && busy && naviView == null && foreground) {
+                requestId++
+                busy = false
+                status.text = "경로 탐색 응답 시간 초과 · 다시 검색하세요."
+                trace("route timeout")
+            }
+        }, 25000)
     }
     private fun showNavi(trip: KNTrip?, session: SavedSession = SavedSession("safety")) {
         if(!hasPermission() || !foreground || naviView != null) return
