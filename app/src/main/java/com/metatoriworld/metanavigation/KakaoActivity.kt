@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.location.Geocoder
 import android.location.Location
@@ -37,7 +38,8 @@ import com.kakaomobility.knsdk.guidance.knguidance.voiceguide.KNGuide_Voice
 import com.kakaomobility.knsdk.guidance.knguidance.citsguide.KNGuide_Cits
 import com.kakaomobility.knsdk.trip.kntrip.KNTrip
 import com.kakaomobility.knsdk.trip.kntrip.knroute.KNRoute
-import com.kakaomobility.knsdk.ui.view.KNNaviView
+import com.kakaomobility.knsdk.ui.view.*
+import java.util.Date
 import com.metatoriworld.metanavigation.databinding.StockNaviBinding
 import java.security.MessageDigest
 import java.util.Locale
@@ -47,7 +49,7 @@ import kotlin.math.roundToInt
 /** Standalone stock SDK test. The only custom UI is setup and destination selection. */
 class KakaoActivity : AppCompatActivity(), KNGuidance_GuideStateDelegate,
     KNGuidance_LocationGuideDelegate, KNGuidance_RouteGuideDelegate,
-    KNGuidance_SafetyGuideDelegate, KNGuidance_VoiceGuideDelegate, KNGuidance_CitsGuideDelegate {
+    KNGuidance_SafetyGuideDelegate, KNGuidance_VoiceGuideDelegate, KNGuidance_CitsGuideDelegate, KNNaviView_GuideStateDelegate {
     companion object {
         private var installed = false
         private var authenticated = false
@@ -55,7 +57,13 @@ class KakaoActivity : AppCompatActivity(), KNGuidance_GuideStateDelegate,
     private val prefs by lazy { getSharedPreferences("kakao_settings", MODE_PRIVATE) }
     private val handler = Handler(Looper.getMainLooper())
     private val locationManager by lazy { getSystemService(LOCATION_SERVICE) as LocationManager }
-    private val priority = KNRoutePriority.KNRoutePriority_Recommand
+    private var priority = KNRoutePriority.KNRoutePriority_Recommand
+    private val routeOptions = arrayOf(
+        KNRoutePriority.KNRoutePriority_Recommand,
+        KNRoutePriority.KNRoutePriority_Time,
+        KNRoutePriority.KNRoutePriority_Distance
+    )
+    private val routeLabels = arrayOf("추천 경로", "시간 우선", "거리 우선")
     private val avoid = KNRouteAvoidOption.KNRouteAvoidOption_None.value.toInt()
     private var naviView: KNNaviView? = null
     private var guide: KNGuidance? = null
@@ -67,6 +75,10 @@ class KakaoActivity : AppCompatActivity(), KNGuidance_GuideStateDelegate,
     private var pendingKey: String? = null
     private var pendingSave = false
     private var listener: LocationListener? = null
+    private var latestLocation: Location? = null
+    private var startWaiter: ((Location) -> Unit)? = null
+    private var requestId = 0L
+    private var routeDialog: AlertDialog? = null
     private lateinit var root: LinearLayout
     private lateinit var status: TextView
 
@@ -167,7 +179,7 @@ class KakaoActivity : AppCompatActivity(), KNGuidance_GuideStateDelegate,
             val userId = prefs.getString("installation_id",null) ?: UUID.randomUUID().toString().also {
                 prefs.edit().putString("installation_id",it).apply()
             }
-            KNSDK.initializeWithAppKey(value,"0.9.1",userId) { error ->
+            KNSDK.initializeWithAppKey(value,"0.9.2",userId) { error ->
                 runOnUiThread {
                     busy = false
                     if(isFinishing || isDestroyed) return@runOnUiThread
@@ -192,59 +204,113 @@ class KakaoActivity : AppCompatActivity(), KNGuidance_GuideStateDelegate,
         status.text = "카카오 인증 완료 · 정차 상태에서만 시험"
         val destination = EditText(this).apply { hint = "목적지 주소 또는 장소명"; setSingleLine(true) }
         root.addView(destination)
-        button("목적지 검색") { search(destination.text.toString().trim()) }
-        button("목적지 없이 순정 화면 열기") { showNavi(null) }
+        val options = Spinner(this).apply {
+            adapter = ArrayAdapter(this@KakaoActivity, android.R.layout.simple_spinner_dropdown_item, routeLabels)
+            setSelection(routeOptions.indexOf(priority).coerceAtLeast(0))
+        }
+        root.addView(options)
+        button("목적지 검색") {
+            priority = routeOptions[options.selectedItemPosition.coerceIn(0, routeOptions.lastIndex)]
+            search(destination.text.toString().trim())
+        }
+        button("안전운전 시작 · 목적지 없이 지도") { showNavi(null) }
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            button("안내 유지 알림 허용") { requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 202) }
+        }
+        note("목적지 검색은 기기 주소 검색을 사용합니다. 경로/예상 시간은 카카오 SDK 기준입니다.")
+        warmLocation()
     }
     private fun search(query: String) {
         if(query.isBlank()) { status.text = "목적지를 입력하세요."; return }
+        val id = ++requestId
         busy = true; status.text = "목적지 검색 중…"
         Thread {
             val results = try {
                 Geocoder(this, Locale.KOREA).getFromLocationName(query,5)?.filter { it.hasLatitude() && it.hasLongitude() }.orEmpty()
             } catch(_: Exception) { emptyList() }
             runOnUiThread {
+                if(isFinishing || isDestroyed || !foreground || requestId != id) return@runOnUiThread
                 busy = false
-                if(isFinishing || isDestroyed || !foreground) return@runOnUiThread
                 if(results.isEmpty()) { status.text = "검색 결과 없음 · 도로명 주소로 다시 검색하세요."; return@runOnUiThread }
                 val labels = results.map { it.getAddressLine(0) ?: it.featureName ?: query }
-                AlertDialog.Builder(this).setTitle("목적지 선택").setItems(labels.toTypedArray()) { _, i ->
+                routeDialog = AlertDialog.Builder(this).setTitle("목적지 선택").setItems(labels.toTypedArray()) { _, i ->
                     val dest = results[i]
-                    AlertDialog.Builder(this).setMessage(labels[i]).setNegativeButton("취소",null)
+                    routeDialog = AlertDialog.Builder(this).setMessage(labels[i]).setNegativeButton("취소",null)
                         .setPositiveButton("경로 검색") { _, _ -> findStart { start -> createTrip(start,labels[i],dest.longitude,dest.latitude) } }.show()
                 }.show()
             }
         }.start()
     }
-    @SuppressLint("MissingPermission")
-    private fun findStart(done: (Location) -> Unit) {
-        if(!hasPermission()) { fail("정확한 위치 권한이 필요합니다."); return }
-        busy = true; status.text = "출발 위치 수신 중…"
-        fun usable(l: Location): Boolean = !l.isFromMockProvider && l.hasAccuracy() && l.accuracy <= 40f &&
+    private fun usable(l: Location): Boolean =
+        !l.isFromMockProvider && l.hasAccuracy() && l.accuracy in 0f..40f &&
             SystemClock.elapsedRealtimeNanos() - l.elapsedRealtimeNanos in 0L..15_000_000_000L
+
+    // Warm GPS only on the visible destination screen; the official SDK owns guidance GPS.
+    @SuppressLint("MissingPermission")
+    private fun warmLocation() {
+        if (!authenticated || !foreground || naviView != null || !hasPermission() || listener != null) return
         try {
-            val cached = locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER)
-            if(cached != null && usable(cached)) { done(cached); return }
+            val providers = listOf(LocationManager.GPS_PROVIDER, "fused").filter {
+                it in locationManager.allProviders && locationManager.isProviderEnabled(it)
+            }
+            if (providers.isEmpty()) return
+            latestLocation = providers.mapNotNull { locationManager.getLastKnownLocation(it) }
+                .filter { usable(it) }.maxByOrNull { it.elapsedRealtimeNanos }
             val callback = object : LocationListener {
                 override fun onLocationChanged(location: Location) {
-                    if(listener !== this || !usable(location)) return
-                    cancelLocation(); done(location)
+                    if (listener !== this || !foreground || !usable(location)) return
+                    latestLocation = location
+                    val ready = startWaiter
+                    if (ready != null) {
+                        startWaiter = null
+                        ready(location)
+                    }
                 }
                 override fun onProviderEnabled(provider: String) = Unit
                 override fun onProviderDisabled(provider: String) = Unit
                 override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) = Unit
             }
             listener = callback
-            locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, callback, Looper.getMainLooper())
-            handler.postDelayed({
-                if(listener === callback) { cancelLocation(); fail("GPS 위치를 받지 못했습니다. 실외에서 다시 시도하세요.") }
-            }, 20000)
-        } catch(e: Exception) { cancelLocation(); fail("GPS 시작 실패", e) }
+            providers.forEach { locationManager.requestLocationUpdates(it, 1000L, 0f, callback, Looper.getMainLooper()) }
+        } catch(e: Exception) { cancelLocation() }
+    }
+
+    private fun findStart(done: (Location) -> Unit) {
+        if(!hasPermission()) { fail("정확한 위치 권한이 필요합니다."); return }
+        val id = ++requestId
+        busy = true; status.text = "정확한 출발 위치 수신 중…"
+        warmLocation()
+        val cached = latestLocation
+        if (cached != null && usable(cached)) { done(cached); return }
+        if (listener == null) { fail("위치 서비스가 꺼져 있거나 GPS를 사용할 수 없습니다."); return }
+        startWaiter = done
+        routeDialog = AlertDialog.Builder(this).setTitle("출발 위치 수신 중")
+            .setMessage("정확한 위치가 확인되면 경로를 검색합니다.")
+            .setNegativeButton("취소") { _, _ -> requestId++; startWaiter = null; busy = false; status.text = "경로 검색 취소" }
+            .setCancelable(false).show()
+        val wait = startWaiter
+        startWaiter = { location ->
+            routeDialog?.dismiss(); routeDialog = null
+            wait?.invoke(location)
+        }
+        handler.postDelayed({
+            if (requestId == id && startWaiter != null) {
+                startWaiter = null
+                routeDialog?.dismiss(); routeDialog = null
+                fail("GPS 위치를 받지 못했습니다. 실외에서 다시 시도하세요.")
+            }
+        }, 30000)
     }
     private fun cancelLocation() {
-        listener?.let { runCatching { locationManager.removeUpdates(it) } }; listener = null
+        listener?.let { runCatching { locationManager.removeUpdates(it) } }
+        listener = null
+        latestLocation = null
+        startWaiter = null
     }
     private fun createTrip(start: Location, name: String, longitude: Double, latitude: Double) {
         if(!foreground || isDestroyed) { busy = false; return }
+        val id = requestId
+        val selectedPriority = priority
         status.text = "카카오 경로 검색 중…"
         try {
             val a = KNSDK.convertWGS84ToKATEC(start.longitude,start.latitude)
@@ -253,14 +319,29 @@ class KakaoActivity : AppCompatActivity(), KNGuidance_GuideStateDelegate,
             val to = KNPOI(name,b.x.roundToInt(),b.y.roundToInt())
             KNSDK.makeTripWithStart(from,to,null) { error, trip ->
                 runOnUiThread {
-                    if(isDestroyed || !foreground) { busy = false; return@runOnUiThread }
+                    if(isDestroyed || !foreground || requestId != id) return@runOnUiThread
                     if(error != null || trip == null) { fail("경로 생성 실패"); return@runOnUiThread }
-                    trip.routeWithPriority(priority,avoid) { routeError, routes ->
+                    trip.routeWithPriority(selectedPriority,avoid) { routeError, routes ->
                         runOnUiThread {
+                            if(isDestroyed || !foreground || requestId != id) return@runOnUiThread
                             busy = false
-                            if(isDestroyed || !foreground) return@runOnUiThread
                             if(routeError != null || routes.isNullOrEmpty()) fail("경로 검색 실패")
-                            else showNavi(trip)
+                            else {
+                                val route = routes.first()
+                                val minutes = (route.totalTime.toLong().coerceAtLeast(0) + 59) / 60
+                                val arrival = android.text.format.DateFormat.getTimeFormat(this@KakaoActivity)
+                                    .format(Date(System.currentTimeMillis() + route.totalTime.toLong().coerceAtLeast(0) * 1000))
+                                val distance = String.format(Locale.KOREA, "%.1f km", route.totalDist / 1000.0)
+                                status.text = "카카오 SDK 경로 검색 완료"
+                                routeDialog = AlertDialog.Builder(this@KakaoActivity).setTitle("경로 확인")
+                                    .setMessage(name + "\n" + routeLabels[routeOptions.indexOf(selectedPriority).coerceAtLeast(0)] +
+                                        " · " + distance + " · 약 " + minutes + "분\n예상 도착 " + arrival +
+                                        "\n교통 상황에 따라 달라질 수 있습니다.")
+                                    .setNegativeButton("취소", null)
+                                    .setPositiveButton("안내 시작") { _, _ ->
+                                        if (foreground && requestId == id) showNavi(trip)
+                                    }.show()
+                            }
                         }
                     }
                 }
@@ -269,7 +350,9 @@ class KakaoActivity : AppCompatActivity(), KNGuidance_GuideStateDelegate,
         catch(e: LinkageError) { fail("SDK 경로 생성 실패",e) }
     }
     private fun showNavi(trip: KNTrip?) {
-        if(!hasPermission() || !foreground) return
+        if(!hasPermission() || !foreground || naviView != null) return
+        cancelLocation()
+        requestId++
         try {
             val g = KNSDK.sharedGuidance() ?: error("SDK guidance unavailable")
             val binding = StockNaviBinding.inflate(layoutInflater)
@@ -283,9 +366,18 @@ class KakaoActivity : AppCompatActivity(), KNGuidance_GuideStateDelegate,
             g.safetyGuideDelegate = this
             g.voiceGuideDelegate = this
             g.citsGuideDelegate = this
-            g.useBackgroundUpdate = false
+            g.useBackgroundUpdate = true
+            view.guideStateDelegate = this
+            // The activity content is already laid out below Android's system status bar.
+            view.statusbarHeight = 0
             syncLifecycle()
             view.initWithGuidance(g,trip,priority,avoid)
+            view.statusbarHeight = 0
+            try {
+                startForegroundService(Intent(this, NavigationSessionService::class.java))
+            } catch (e: Exception) {
+                Toast.makeText(this,"백그라운드 위치 유지 실패 · 앱을 열린 상태로 사용하세요.",Toast.LENGTH_LONG).show()
+            }
         } catch(e: Exception) { stopGuide(); showHome(); showNaviError(e) }
         catch(e: LinkageError) { stopGuide(); showHome(); showNaviError(e) }
     }
@@ -299,7 +391,9 @@ class KakaoActivity : AppCompatActivity(), KNGuidance_GuideStateDelegate,
             .setPositiveButton("닫기",null).show()
     }
     private fun stopGuide() {
+        stopService(Intent(this, NavigationSessionService::class.java))
         val g = guide ?: return
+        naviView?.guideStateDelegate = null
         guide = null
         naviView = null
         runCatching {
@@ -317,7 +411,7 @@ class KakaoActivity : AppCompatActivity(), KNGuidance_GuideStateDelegate,
         if(!sdkForeground) { KNSDK.handleWillEnterForeground(); sdkForeground = true }
         if(resumed && !sdkActive) { KNSDK.handleDidBecomeActive(); sdkActive = true }
     }
-    override fun onStart() { super.onStart(); foreground = true; syncLifecycle() }
+    override fun onStart() { super.onStart(); foreground = true; syncLifecycle(); warmLocation() }
     override fun onResume() { super.onResume(); resumed = true; syncLifecycle() }
     override fun onPause() {
         resumed = false
@@ -327,16 +421,41 @@ class KakaoActivity : AppCompatActivity(), KNGuidance_GuideStateDelegate,
     override fun onStop() {
         foreground = false
         cancelLocation()
+        requestId++
+        routeDialog?.dismiss(); routeDialog = null
+        if (busy && naviView == null && authenticated && ::status.isInitialized) status.text = "화면 복귀 후 다시 검색하세요."
         busy = false
-        if(naviView != null) { stopGuide(); showHome() }
+        // Do not stop a live guidance session simply because another app becomes visible.
         if(sdkForeground) { runCatching { KNSDK.handleDidEnterBackground() }; sdkForeground = false }
         super.onStop()
     }
-    override fun onDestroy() { cancelLocation(); handler.removeCallbacksAndMessages(null); stopGuide(); super.onDestroy() }
+    override fun onDestroy() {
+        cancelLocation()
+        routeDialog?.dismiss(); routeDialog = null
+        handler.removeCallbacksAndMessages(null)
+        stopGuide()
+        super.onDestroy()
+    }
+
+    override fun naviViewGuideState(state: KNGuideState) = Unit
+    override fun naviViewGuideEnded() {
+        // Let the SDK finish its UI callback before removing the view.
+        val endedView = naviView
+        handler.post {
+            if (endedView != null && naviView === endedView && !isFinishing && !isDestroyed) {
+                stopGuide()
+                showHome()
+            }
+        }
+    }
 
     // Forward all guidance events to the official view, without custom positioning, voice, or graphics.
     override fun guidanceGuideStarted(guidance: KNGuidance) { naviView?.guidanceGuideStarted(guidance) }
-    override fun guidanceGuideEnded(guidance: KNGuidance) { naviView?.guidanceGuideEnded(guidance,true) }
+    override fun guidanceGuideEnded(guidance: KNGuidance) {
+        if (guide !== guidance) return
+        stopService(Intent(this, NavigationSessionService::class.java))
+        naviView?.guidanceGuideEnded(guidance,true)
+    }
     override fun guidanceCheckingRouteChange(guidance: KNGuidance) { naviView?.guidanceCheckingRouteChange(guidance) }
     override fun guidanceRouteUnchanged(guidance: KNGuidance) { naviView?.guidanceRouteUnchanged(guidance) }
     override fun guidanceRouteUnchangedWithError(guidance: KNGuidance,error: KNError) { naviView?.guidanceRouteUnchangedWithError(guidance,error) }
